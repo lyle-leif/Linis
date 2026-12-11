@@ -28,6 +28,7 @@ import zipfile
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Collection
 
 from . import classifier, db, installed_apps, safety, scanner, summarize
 from .config import Context
@@ -118,7 +119,22 @@ def is_kept(row, keeps: list[sqlite3.Row]) -> bool:
 # Refresh
 # --------------------------------------------------------------------------- #
 def refresh(ctx: Context, conn: sqlite3.Connection, *, now: float | None = None) -> list[Suggestion]:
+    return refresh_detailed(ctx, conn, now=now)[0]
+
+
+def refresh_detailed(
+    ctx: Context, conn: sqlite3.Connection, *, now: float | None = None, allow_recent: Collection[int] = (),
+) -> tuple[list[Suggestion], list[Suggestion]]:
+    """Like ``refresh``, and also return the would-be suggestions for ``allow_recent`` files
+    that were held back ONLY because they are recent (not open, not protected in any other way).
+
+    The Downloads watcher uses this for files it just saw arrive: same evidence, same
+    reasons — but they are never stored as suggestions (``linis review`` still waits
+    ``recent_days`` before suggesting them).
+    """
     now = now or time.time()
+    allow_recent = set(allow_recent)
+    recent_only: list[Suggestion] = []
     settings = db.all_settings(conn)
     roots = safety.scan_roots(ctx, conn)
     apps = installed_apps.list_installed(ctx)
@@ -239,13 +255,18 @@ def refresh(ctx: Context, conn: sqlite3.Connection, *, now: float | None = None)
         if page_cache[parent]:
             continue  # part of a saved web page: removing it breaks the page
         v = safety.check_path(f["path"], ctx, roots=roots, recent_days=settings["recent_days"])
+        target = out
         if not v.suggestable:
-            continue
+            only_recent = (fid in allow_recent and v.ok and (v.soft & v.NO_SUGGEST) == {"recent"}
+                           and not any("currently open" in w for w in v.warnings))
+            if not only_recent:
+                continue
+            target = recent_only
         if not s.summary:
             s.summary = summarize.facts_line(f, now=now)
         if "onedrive" in v.soft:
             s.reasons.append("Synced to OneDrive — deleting also removes the cloud copy")
-        out.append(s)
+        target.append(s)
 
     conn.execute("DELETE FROM suggestions")
     conn.executemany(
@@ -253,7 +274,8 @@ def refresh(ctx: Context, conn: sqlite3.Connection, *, now: float | None = None)
         [(s.file_id, s.confidence, s.kind, json.dumps(s.reasons), s.keeper_id, s.summary) for s in out],
     )
     conn.commit()
-    return sorted(out, key=lambda s: (-RANK[s.confidence], -s.size))
+    order = lambda s: (-RANK[s.confidence], -s.size)  # noqa: E731
+    return sorted(out, key=order), sorted(recent_only, key=order)
 
 
 def _short(path: str, ctx: Context) -> str:

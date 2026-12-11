@@ -110,6 +110,14 @@ for fn in (chat_cmd.chat, chat_cmd.do):
 from .config_cmd import config_app  # noqa: E402
 
 app.add_typer(config_app, name="config", rich_help_panel=SETTINGS)
+
+from .apps_cmd import apps_app  # noqa: E402
+
+app.add_typer(apps_app, name="apps", rich_help_panel=LOOK)
+
+from .watch_cmd import watch  # noqa: E402
+
+app.command(rich_help_panel=LOOK)(watch)
 app.registered_commands[0].rich_help_panel = SETTINGS  # info
 
 

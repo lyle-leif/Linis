@@ -262,6 +262,60 @@ def is_it_safe(ctx: Context, conn, path: str) -> IntentResult:
     return IntentResult("is_it_safe", " ".join(_verdict(ctx, conn, path)), topic=path)
 
 
+APPS = re.compile(r"\b(apps?|programs?|software|applications?|games?)\b")
+UNINSTALL = re.compile(r"\b(uninstall\w*|remove (the )?app|get rid of (the )?app)\b")
+
+
+def _apps_report(ctx: Context):
+    from . import apps
+
+    rep = apps.load(ctx)
+    if rep is None:
+        rep = apps.build_report(ctx)
+        apps.save(ctx, rep)
+    return rep
+
+
+def biggest_apps(ctx: Context, show_all: bool = False) -> IntentResult:
+    rep = _apps_report(ctx)
+    shown = [a for a in rep.apps if show_all or not (a.protected and "Windows" in a.protected)]
+    n = 60 if show_all else 12
+    rows = [[_size(a.total), a.name, _size(a.install_size), _size(a.data_size),
+             ("protected: " + a.protected) if a.protected else (a.hint or "")] for a in shown[:n]]
+    top = next((a for a in shown if a.can_uninstall), None)
+    text = (f"{len(rep.apps)} apps use {_size(sum(a.total for a in rep.apps))} (program + cache folders). "
+            + (f"The biggest one you could remove is {top.name} ({_size(top.total)}). " if top else "")
+            + (f"Say \"uninstall {top.name}\" to see how, or run  linis apps show \"{top.name}\" ."
+               if top else "See details with  linis apps show NAME ."))
+    return IntentResult("biggest_apps", text,
+                        [Table("Installed apps by size", ["Total", "App", "Program", "Cache/data", "Notes"], rows)],
+                        show_all=show_all)
+
+
+def how_to_uninstall(ctx: Context, name: str) -> IntentResult:
+    from . import apps
+
+    rep = _apps_report(ctx)
+    found = apps.find(rep, name) if name else []
+    if not found:
+        return IntentResult("how_to_uninstall", f"I can't find an installed app called {name!r}. "
+                                                "Say \"which apps take space\" to see the list.")
+    if len(found) > 1:
+        return IntentResult("how_to_uninstall", "Several apps match: " + ", ".join(a.name for a in found[:8])
+                            + ". Which one?")
+    a = found[0]
+    lines = [f"{a.name} uses {_size(a.total)} ({_size(a.install_size)} program, {_size(a.data_size)} cache/data)."]
+    if a.hint:
+        lines.append(a.hint)
+    if a.protected:
+        lines.append(f"Linis won't uninstall it: {a.protected}.")
+    else:
+        lines.append(f"To remove it, run:  linis apps uninstall \"{a.name}\"  — Linis shows the details, asks "
+                     "for your y, then starts the app's own uninstaller (the same as Settings > Apps). "
+                     "I can't uninstall from the chat, and uninstalling can't be undone with linis undo.")
+    return IntentResult("how_to_uninstall", " ".join(lines))
+
+
 def what_can_i_clean(ctx: Context, conn, show_all: bool = False) -> IntentResult:
     from . import evidence
 
@@ -307,6 +361,12 @@ def route(ctx: Context, conn: sqlite3.Connection, text: str, mem: Memory) -> Int
             mem.topic = r.topic
         return r
 
+    if UNINSTALL.search(w):
+        m = re.search(r"(?:uninstall\w*|remove|get rid of)\s+(?:the\s+)?(?:app\s+)?(.+?)(?:\s+app)?[?.!]*$",
+                      text.strip(), re.I)
+        return done(how_to_uninstall(ctx, (m.group(1) if m else "").strip()))
+    if APPS.search(w) and (space or show_all or re.search(r"\b(which|what|list|show)\b", w)) and not inside:
+        return done(biggest_apps(ctx, show_all))
     # Ticking/deleting specific files is the model's job (it must call mark and argue).
     if re.search(r"\b(tick|mark|untick|unmark|keep)\b", w):
         return None
@@ -328,6 +388,8 @@ def route(ctx: Context, conn: sqlite3.Connection, text: str, mem: Memory) -> Int
             return done(biggest_folders(ctx, report, True))
         if mem.last_intent == "biggest_files":
             return done(biggest_files(ctx, conn, report, True))
+        if mem.last_intent == "biggest_apps":
+            return done(biggest_apps(ctx, True))
         if mem.last_intent == "what_can_i_clean":
             return done(what_can_i_clean(ctx, conn, True))
         if mem.last_intent == "folder_contents" and mem.last_target:

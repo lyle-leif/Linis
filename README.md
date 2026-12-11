@@ -34,7 +34,7 @@ linis undo          # changed your mind? restores the last clean
 
 | Group | Commands |
 |---|---|
-| Look (read-only) | `scan`, `status`, `projects`, `files`, `dupes`, `show <id>`, `explain <id>`, `storage` |
+| Look (read-only) | `scan`, `status`, `projects`, `files`, `dupes`, `show <id>`, `explain <id>`, `storage`, `apps`, `watch` |
 | Decide | `browse [folder]`, `quick`, `review [--ai]`, `mark <id…>`, `unmark <id…>`, `keep <id…>` / `keep --pattern "*.psd"` |
 | Act | `clean [--dry-run]`, `undo [batch]`, `history`, `move <id> <folder>` |
 | Assistant | `chat`, `do "<task>"` (free local AI; it can never delete) |
@@ -64,6 +64,18 @@ It **cannot delete**. When it wants to clean, Linis shows you the normal `linis 
 Common questions are answered by Linis's own code with **real tables** (no made-up numbers): *"what eats my storage?"*, *"show all"*, *"what's inside Temp?"*, *"what's inside that?"*, *"is it safe to delete it?"*, *"what can I clean?"*. The assistant remembers what you were talking about, so "that" and "it" work. Asking it to tick a file by name ("tick thesis.docx", "mark it anyway") always goes through Linis's safety checks, which tick it, refuse it, or argue with the evidence and wait for your y.
 
 Model: `auto` picks the best one you have installed (`qwen2.5:7b` → `llama3.1:8b` → `qwen2.5:3b`; all free). Get the recommended one with `ollama pull qwen2.5:7b`, or choose your own with `linis config set ollama_model <name>`.
+
+## Apps that use your space
+
+`linis apps` lists your installed apps by the space they really use: the program folder **plus** their cache/data folders in AppData and ProgramData (read-only, measured on disk), with when each was last active and a tip (e.g. "clear CapCut's cache in its settings first"). `linis apps show <name>` shows where an app keeps its data.
+
+`linis apps uninstall <name>` shows the details, asks for your **y**, then starts the app's **own official uninstaller** (the same one Settings > Apps runs), and you click through it. Linis never deletes app files itself. Uninstalling can't be undone with `linis undo`, so Linis says so before asking. Programming tools (S12) and Windows parts, drivers and shared runtimes are never offered. Leftover folders are listed afterwards with advice, not deleted.
+
+In the chat: *"which apps take the most space?"*, *"uninstall CapCut"* (the chat explains and gives you the command; it never uninstalls).
+
+## Watch your Downloads
+
+`linis watch` keeps an eye on Downloads **only while that window is open** (no startup entries, nothing runs in the background after you close it). When a download finishes it tells you if it can go: an installer for an app you already have, an exact duplicate, a zip you already extracted, a download stuck half-way, or "you just installed X, its installer can go". It never deletes; `--mark` ticks the proven ones for `linis review` / `linis clean`. `--once` checks once and exits. Ctrl+C stops it.
 
 ## Where is my disk space going?
 
