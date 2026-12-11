@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import Optional
 
 import typer
+from rich.markup import escape
 from rich.table import Table
 
 from linis.core import db, project_guard
@@ -21,7 +22,7 @@ def _status(p: Project) -> str:
     if p.kind == "code":
         return "[warn]⚠ no git — not backed up[/]"
     if p.error:
-        return f"[warn]⚠ {p.error}[/]"
+        return f"[warn]⚠ {escape(p.error)}[/]"
     bits = []
     if p.dirty:
         bits.append(f"[warn]⚠ {p.dirty} uncommitted[/]")
@@ -106,9 +107,9 @@ def projects(
         remote = p.github_url or p.remote_url or "—"
         bloat = ", ".join(f"{k} {human_size(v)}" for k, v in sorted(p.bloat.items(), key=lambda kv: -kv[1]))
         t.add_row(
-            p.name, _status(p), p.branch or "—",
-            f"{_when(commit.get('date'))} {commit.get('subject', '')[:40]}".strip() if commit else "—",
-            remote, bloat or "—",
+            escape(p.name), _status(p), escape(p.branch or "—"),
+            escape(f"{_when(commit.get('date'))} {commit.get('subject', '')[:40]}".strip()) if commit else "—",
+            escape(remote), bloat or "—",
         )
     console.print(t)
     console.print("[muted]🔒 Everything inside these folders is protected. Regenerable folders are shown for "

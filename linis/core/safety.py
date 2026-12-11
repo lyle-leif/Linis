@@ -82,9 +82,17 @@ class ProtectedPathError(PermissionError):
 class SafetyVerdict:
     path: Path
     blocked: list[str] = field(default_factory=list)   # hard reasons
-    warnings: list[str] = field(default_factory=list)  # soft reasons
+    warnings: list[str] = field(default_factory=list)  # soft reasons (human text)
+    soft: set[str] = field(default_factory=set)        # codes: recent code important documents onedrive
     repo: Path | None = None
     code_folder: Path | None = None
+
+    # Soft codes that stop a file from being *auto-suggested* (OneDrive does not).
+    NO_SUGGEST = frozenset({"recent", "code", "important", "documents"})
+
+    @property
+    def suggestable(self) -> bool:
+        return self.ok and not (self.soft & self.NO_SUGGEST)
 
     @property
     def ok(self) -> bool:
@@ -187,6 +195,28 @@ def is_link(path: Path) -> bool:
     if stat.S_ISLNK(st.st_mode):
         return True
     return getattr(st, "st_reparse_tag", 0) in _LINK_TAGS
+
+
+def is_locked(path: Path) -> bool:
+    """Is another program holding the file open without sharing delete access?
+
+    Opens with *zero* access rights (attributes only) and full sharing except
+    delete... then asks for DELETE sharing. If that fails with a sharing
+    violation, someone has it open. Nothing is read or written.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    DELETE, SHARE_ALL, OPEN_EXISTING = 0x00010000, 0x7, 3
+    h = k32.CreateFileW(str(path), DELETE, SHARE_ALL, None, OPEN_EXISTING, 0x02000000, None)
+    if h in (None, wintypes.HANDLE(-1).value):
+        return ctypes.get_last_error() == 32  # ERROR_SHARING_VIOLATION
+    k32.CloseHandle(h)
+    return False
 
 
 def is_cloud_only(attrs: int) -> bool:
@@ -301,18 +331,27 @@ def check_path(
 
         # ---- soft warnings ------------------------------------------------
         if is_recent(st, recent_days):
+            v.soft.add("recent")
             v.warnings.append(f"created or modified in the last {recent_days} days")
+        # Never touch a cloud-only placeholder: opening one can trigger a download.
+        if not stat.S_ISDIR(st.st_mode) and not is_cloud_only(attrs) and is_locked(real):
+            v.soft.add("recent")
+            v.warnings.append("currently open in another program")
 
     code = find_code_folder(real, root) if root is not None and v.repo is None else None
     if code is not None:
         v.code_folder = code
+        v.soft.add("code")
         v.warnings.append(f"inside a code folder without git: {code.name}")
     if is_important_name(real.name):
+        v.soft.add("important")
         v.warnings.append("name looks important (resume, thesis, receipt...)")
     docs = ctx.folders.get("Documents")
     if docs is not None and is_within(real, docs):
+        v.soft.add("documents")
         v.warnings.append("in Documents")
     if ctx.onedrive_root is not None and is_within(real, ctx.onedrive_root):
+        v.soft.add("onedrive")
         v.warnings.append("synced to OneDrive — deleting also removes the cloud copy")
 
     return v

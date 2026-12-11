@@ -39,6 +39,31 @@ def test_projects_command(sandbox):
     assert "delete" not in r.output.lower().replace("never deletes", "")
 
 
+def test_status_files_dupes_show(sandbox):
+    assert run(sandbox, "files").exit_code == 1  # no scan yet
+    run(sandbox, "scan")
+    r = run(sandbox, "status")
+    assert r.exit_code == 0 and "can be cleaned" in r.output and "protected projects" in r.output
+    r = run(sandbox, "files")
+    assert r.exit_code == 0 and "DiscordSetup.exe" in r.output and "resume.pdf" not in r.output
+    assert "[/]" not in r.output  # markup is escaped properly
+    r = run(sandbox, "files", "--type", "installer")
+    assert "ZetaToolSetup.exe" in r.output and "project.zip" not in r.output
+    r = run(sandbox, "dupes")
+    assert r.exit_code == 0 and "★ keep" in r.output and "photo.jpg" in r.output
+    r = run(sandbox, "files", "--every", "--in", "documents")
+    assert "thesis.docx" in r.output
+    import sqlite3
+
+    conn = sqlite3.connect(sandbox / ".linis" / "linis.db")
+    fid = conn.execute("SELECT id FROM files WHERE name = 'project.zip'").fetchone()[0]
+    r = run(sandbox, "show", str(fid))
+    assert r.exit_code == 0 and "already extracted" in r.output and "README.md" in r.output
+    fid = conn.execute("SELECT id FROM files WHERE name = '.env'").fetchone()[0]
+    r = run(sandbox, "show", str(fid))
+    assert "secret" in r.output and "API_KEY" not in r.output
+
+
 def test_scan_outside_roots_command(sandbox):
     r = run(sandbox, "scan", str(sandbox / "remotes"))
     assert r.exit_code == 2

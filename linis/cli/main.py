@@ -69,9 +69,9 @@ def info() -> None:
     console.print(t)
 
 
-from linis.core import project_guard  # noqa: E402
+from linis.core import evidence, project_guard  # noqa: E402
 
-from . import projects_cmd, scan_cmd  # noqa: E402
+from . import files_cmd, projects_cmd, scan_cmd  # noqa: E402
 
 
 def _guard_hook(ctx, conn, result) -> None:
@@ -79,10 +79,19 @@ def _guard_hook(ctx, conn, result) -> None:
     project_guard.run(ctx, conn, result.scan_id)
 
 
-after_scan_hooks.append(_guard_hook)
+def _evidence_hook(ctx, conn, result) -> None:
+    """Analysing files"""
+    evidence.refresh(ctx, conn)
+
+
+after_scan_hooks.extend([_guard_hook, _evidence_hook])
 
 app.command()(scan_cmd.scan)
+app.command()(files_cmd.status)
 app.command()(projects_cmd.projects)
+app.command()(files_cmd.files)
+app.command()(files_cmd.dupes)
+app.command()(files_cmd.show)
 
 
 def run() -> None:
