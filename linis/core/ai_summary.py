@@ -132,8 +132,10 @@ def explain(ctx: Context, conn: sqlite3.Connection, file_id: int, *, timeout: fl
     if row is None:
         raise ValueError("unknown ID — run linis files to see IDs")
     row = dict(row)
-    model = db.get_setting(conn, "ollama_model")
     url = ensure_local(db.get_setting(conn, "ollama_url"))
+    from . import llm
+
+    model = llm.resolve_model(url, db.get_setting(conn, "ollama_model"))
     text = build_input(ctx, conn, row)
     key = _cache_key(model, text)
     if not refresh:

@@ -15,6 +15,7 @@ class FakeReply:
     pending_clean: bool = False
     pending_undo: bool = False
     pending_overrides: list = field(default_factory=list)
+    tables: list = field(default_factory=list)
 
 
 class FakeAgent:
@@ -101,3 +102,12 @@ def test_help_lists_assistant_and_browse(sandbox):
     r = run(sandbox, "--help")
     for cmd in ("chat", "do", "browse"):
         assert cmd in r.output
+
+
+def test_tables_print_paths_exactly(sandbox, fake):
+    from linis.core.intents import Table
+
+    fake(FakeReply("Here.", tables=[Table("Inside", ["Size", "Name"], [["1 KB", "VSTelem\\"], ["2 KB", "[x] a.txt"]])]))
+    r = run(sandbox, "do", "what's inside temp")
+    assert "VSTelem\\ " in r.output or "VSTelem\\\n" in r.output or "VSTelem\\" in r.output
+    assert "VSTelem\\\\" not in r.output and "[x] a.txt" in r.output

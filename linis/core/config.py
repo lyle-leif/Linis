@@ -45,7 +45,7 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "large_file_age_days": 180,
     "big_batch_bytes": 5 * 1024**3,
     "big_batch_files": 200,
-    "ollama_model": "qwen2.5:3b",
+    "ollama_model": "auto",  # "auto" = best installed (llm.PREFERRED_MODELS)
     "ollama_url": "http://localhost:11434",
     "agent_max_steps": 6,  # tool-call rounds per question for the chat assistant
 }

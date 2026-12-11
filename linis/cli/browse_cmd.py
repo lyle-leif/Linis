@@ -210,7 +210,7 @@ def run_browser(state: browser.BrowserState) -> str | None:
         return HTML(f"<title>{escape(str(state.cwd))}</title>{where}  <muted>sort: {state.sort}</muted>{filt}")
 
     def visible_rows():
-        return max(4, size().rows - 8)
+        return max(4, size().rows - 9)
 
     def window(lst, cursor):
         n = visible_rows()
@@ -269,7 +269,7 @@ def run_browser(state: browser.BrowserState) -> str | None:
                 Window(FormattedTextControl(files_pane)),
             ]),
             Window(height=1, char="─", style="#4e4e4e"),
-            Window(FormattedTextControl(info), height=1),
+            Window(FormattedTextControl(info), height=2, wrap_lines=True),
             Window(FormattedTextControl(footer), height=2),
         ])),
         key_bindings=kb, style=style, full_screen=True, mouse_support=False,
@@ -308,7 +308,7 @@ def browse(
                 continue
             break
     finally:
-        state.sizer.close()
+        state.close()
 
     n, total = browser.picked(conn)
     console.print(f"[title]{n} file(s) ticked[/] · {human_size(total)}  [muted](nothing deleted yet)[/]")

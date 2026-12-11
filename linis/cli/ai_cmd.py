@@ -54,7 +54,7 @@ def explain(
     console.print(f"[path]{escape(_rel(row['path'], ctx))}[/]")
     console.print(f"[muted]{escape(summarize.facts_line(row))}[/]")
     try:
-        with console.status(f"[silver]Asking {escape(db.get_setting(conn, 'ollama_model'))} (local)…"):
+        with console.status("[silver]Asking the local AI…"):
             r = ai_summary.explain(ctx, conn, file_id, refresh=refresh)
     except ai_summary.AIRefused as e:
         console.print(f"[warn]🔒 Not sent to the AI:[/] {escape(str(e))}")

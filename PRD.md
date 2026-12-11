@@ -52,6 +52,7 @@ A single user: a CS student and developer on Windows 11 with ~18 git repos sprea
 | S13 | **`linis storage` is read-only.** It reads sizes and dates only (never file contents), never follows links, reports space actually used on disk, and its hints are plain text pointing to Windows' or the app's own tools. Linis never cleans AppData, Windows or Program Files. |
 | S14 | **The assistant can never delete.** It has no tool that cleans, recycles or removes files; it can only *request* a clean, and the terminal (not the model) shows the plan and waits for the human's y. Ticking a file with soft warnings needs the human's own y; hard-protected files can't be ticked at all. Every assistant tool call is logged; file contents of secrets, protected and cloud-only files never reach the model. Local Ollama only. |
 | S15 | **`linis browse` selects only inside the scan folders.** Any folder may be viewed; files outside the scan folders, in projects, programming files, secrets and dotfolders are shown locked with the reason. Browsing reads metadata only. |
+| S16 | **Numbers come from code, not the model.** Tables in chat (biggest folders, folder contents, suggestions) are built by Linis from its own measurements; the model may comment but never draws numbers it didn't get from a tool. Requests to tick a named file go straight to the safety checks. Folder/file summaries read metadata and, only for allowed files, a short peek (never secrets, programming or protected files, cloud-only files, system or AppData files). |
 
 ## 5. Phases
 

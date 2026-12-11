@@ -29,7 +29,7 @@ NOT_RUNNING = "Ollama isn't running. Start the Ollama app (or run: ollama serve)
 class LLMError(Exception):
     """Something the user can fix (Ollama not running, model not pulled, bad URL).
 
-    ``kind`` is one of: not_local, not_running, model_missing, http, bad_answer.
+    ``kind`` is one of: not_local, not_running, model_missing, http, bad_answer, timeout.
     """
 
     def __init__(self, message: str, kind: str = "http"):
@@ -86,6 +86,35 @@ def generate(url: str, model: str, system: str, prompt: str, *, timeout: float =
         payload["format"] = format
     data = _read_json(_open(url, "/api/generate", model, payload, timeout))
     return data.get("response", "") if isinstance(data, dict) else ""
+
+
+# Best first. All free, all run on a 6 GB GPU. Chosen when ollama_model is "auto".
+PREFERRED_MODELS = ("qwen2.5:7b", "llama3.1:8b", "qwen2.5:3b")
+FALLBACK_MODEL = "qwen2.5:3b"
+_installed_cache: dict[str, list[str]] = {}
+
+
+def installed_models(url: str, timeout: float = 3.0) -> list[str]:
+    """Names of the models Ollama has installed (``/api/tags``); [] if it can't tell."""
+    url = ensure_local(url)
+    if url in _installed_cache:
+        return _installed_cache[url]
+    try:
+        with urllib.request.urlopen(f"{url}/api/tags", timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        names = [m["name"] for m in data.get("models", []) if isinstance(m, dict) and "name" in m]
+    except Exception:
+        return []
+    _installed_cache[url] = names
+    return names
+
+
+def resolve_model(url: str, setting: str | None) -> str:
+    """The model to use: the user's setting, or for "auto" the best installed one."""
+    if setting and setting != "auto":
+        return setting
+    have = {n.removesuffix(":latest") for n in installed_models(url)}
+    return next((m for m in PREFERRED_MODELS if m in have), FALLBACK_MODEL)
 
 
 def _norm_tool_calls(calls) -> list[dict]:

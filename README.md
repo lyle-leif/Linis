@@ -61,11 +61,13 @@ The assistant can look things up, scan, tick and untick files, and explain its p
 
 It **cannot delete**. When it wants to clean, Linis shows you the normal `linis clean` list and waits for *your* y. Undo still works. Slash commands (`/status`, `/scan`, `/quick`, `/browse`, `/review`, `/clean`, `/undo`, `/storage`) work even when the AI is off.
 
-Default model: `qwen2.5:3b` (runs on a 6 GB GPU). For better answers, try `linis config set ollama_model llama3.1:8b` (slower).
+Common questions are answered by Linis's own code with **real tables** (no made-up numbers): *"what eats my storage?"*, *"show all"*, *"what's inside Temp?"*, *"what's inside that?"*, *"is it safe to delete it?"*, *"what can I clean?"*. The assistant remembers what you were talking about, so "that" and "it" work. Asking it to tick a file by name ("tick thesis.docx", "mark it anyway") always goes through Linis's safety checks, which tick it, refuse it, or argue with the evidence and wait for your y.
+
+Model: `auto` picks the best one you have installed (`qwen2.5:7b` → `llama3.1:8b` → `qwen2.5:3b`; all free). Get the recommended one with `ollama pull qwen2.5:7b`, or choose your own with `linis config set ollama_model <name>`.
 
 ## Where is my disk space going?
 
-`linis storage` measures the whole drive and explains the big items in plain words: Temp files, app caches, game data, Windows, installed apps. It is **read-only** (sizes and dates only, no file contents are read) and shows space really used on disk, so sparse files such as Google Play Games' disk image aren't over-counted. The first run takes about 2 minutes; the report is saved and reused for a day (`--refresh` measures again). Look inside any folder with `linis storage --in <folder>`.
+`linis storage` measures the whole drive and explains the big items in plain words: Temp files, app caches, game data, Windows, installed apps. It is **read-only** (sizes and dates only, no file contents are read) and shows space really used on disk, so sparse files such as Google Play Games' disk image aren't over-counted. The first run takes about 2 minutes; the report is saved and reused for a day (`--refresh` measures again). Look inside any folder with `linis storage --in <folder>`: every subfolder and file with its size, a one-line summary of what's inside (file types, how old, a peek at documents) and whether Linis can clean it (`--all` lists everything).
 
 Linis does not clean AppData itself (apps keep settings there). The report points to Windows' own tools instead, such as Settings > System > Storage > Temporary files.
 

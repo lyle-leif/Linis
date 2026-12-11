@@ -102,26 +102,34 @@ def _handle_reply(agent, reply) -> None:
         agent.clear_pending()
 
 
+def _print_tables(tables) -> None:
+    from rich.table import Table
+    from rich.text import Text
+
+    for tb in tables or []:
+        t = Table(title=f"[title]{escape(tb.title)}[/]", title_justify="left", header_style="muted",
+                  border_style="grey30", show_lines=False, expand=True)
+        for k, col in enumerate(tb.columns):
+            if k == 0:
+                t.add_column(col, justify="right", no_wrap=True, width=10)
+            else:
+                t.add_column(col, overflow="fold", style="path" if col in ("Folder", "File", "Name") else None)
+        for row in tb.rows:
+            t.add_row(*[Text(str(c)) for c in row])   # plain text: no markup, no escaping
+        if not tb.rows:
+            t.add_row(*["—"] + [""] * (len(tb.columns) - 1))
+        console.print(t)
+
+
 def _ask(agent, text: str) -> None:
-    printed = {"any": False}
-    status = console.status("[silver]thinking (local AI, the first answer can take a while)…")
-    status.start()
+    from rich.markdown import Markdown
 
-    def on_token(t: str) -> None:
-        if not printed["any"]:
-            status.stop()
-            console.print("[title]Linis[/] ", end="")
-            printed["any"] = True
-        console.print(escape(t), end="", highlight=False, soft_wrap=True)
-
-    try:
-        reply = agent.ask(text, on_token=on_token)
-    finally:
-        status.stop()
-    if printed["any"]:
-        console.print()
-    elif reply.text:
-        console.print(f"[title]Linis[/] {escape(reply.text)}")
+    with console.status("[silver]thinking (local AI on this laptop)…"):
+        reply = agent.ask(text)
+    _print_tables(getattr(reply, "tables", None))
+    if reply.text:
+        console.print("[title]Linis[/]")
+        console.print(Markdown(reply.text))
     _handle_reply(agent, reply)
 
 
@@ -137,12 +145,19 @@ def chat() -> None:
 
     ctx = get_ctx()
     conn = db.open_db(ctx)
-    model = db.get_setting(conn, "ollama_model")
+    from linis.core import llm
+
+    setting = db.get_setting(conn, "ollama_model")
+    try:
+        model = llm.resolve_model(db.get_setting(conn, "ollama_url"), setting)
+    except llm.LLMError:
+        model = setting
     console.print(Panel(
         f"[title]Linis assistant[/] · model [silver]{escape(str(model))}[/] · runs on this laptop, free, nothing is uploaded\n"
         "It can look, scan and tick files, and it will argue with you if something looks important.\n"
         "[warn]It can never delete.[/] Cleaning always shows you the list and waits for your y. Undo works.\n"
-        "[muted]Type /help for commands, /exit to leave.[/]",
+        "[muted]Type /help for commands, /exit to leave.[/]"
+        + ("\n[muted]Tip: for smarter answers run[/] ollama pull qwen2.5:7b" if model == "qwen2.5:3b" else ""),
         border_style="grey30"))
     agent = _make_agent(ctx, conn)
     while True:

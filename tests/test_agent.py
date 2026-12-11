@@ -136,7 +136,7 @@ def test_tool_call_result_answer_loop(ctx, scanned, no_http):
                                    answer="DiscordSetup.exe can go: Discord is installed."))
     a = Agent(ctx, scanned, llm=fake)
     tokens: list[str] = []
-    r = a.ask("what can I clean?", on_token=tokens.append)
+    r = a.ask("which installers are worth a look", on_token=tokens.append)
     assert r.text == "DiscordSetup.exe can go: Discord is installed."
     assert [c["name"] for c in r.tool_calls] == ["status", "list_suggestions"]
     assert r.tool_calls[1]["args"] == {"type": "installer"}
@@ -144,7 +144,7 @@ def test_tool_call_result_answer_loop(ctx, scanned, no_http):
     first = fake.sent[0]
     assert first[0]["role"] == "system" and "NEVER delete" in first[0]["content"]
     assert first[1]["role"] == "system" and "Suggestions: high" in first[1]["content"]  # grounding block
-    assert first[-1] == {"role": "user", "content": "what can I clean?"}
+    assert first[-1] == {"role": "user", "content": "which installers are worth a look"}
     status, sugg = fake.tool_results()
     assert status["high_confidence"]["files"] >= 1 and "marked" in status
     assert any(f["name"] == "DiscordSetup.exe" for f in sugg["files"])
@@ -462,7 +462,7 @@ def test_file_ids_are_remembered_for_the_next_turn(ctx, scanned):
     a.ask("find my thesis")
     a.ask("mark it anyway")
     tid = scanned.execute("SELECT id FROM files WHERE name = 'thesis.docx'").fetchone()[0]
-    assert f"thesis.docx = id {tid}" in json.dumps(llm.sent[-1])
+    assert f"thesis.docx = {tid}" in json.dumps(llm.sent[-1])   # in the grounding, not the history
 
 
 def test_slow_model_is_not_reported_as_not_running(ctx, conn, monkeypatch):
@@ -478,3 +478,26 @@ def test_slow_model_is_not_reported_as_not_running(ctx, conn, monkeypatch):
     with pytest.raises(llm_mod.LLMError) as e:
         llm_mod.chat("http://localhost:11434", "m", [{"role": "user", "content": "hi"}])
     assert e.value.kind == "not_running"
+
+
+def test_tick_by_name_argues_in_code(ctx, scanned, no_http):
+    class NoModel:
+        def chat(self, *a, **k):
+            raise AssertionError("model must not be asked")
+
+    a = Agent(ctx, scanned, llm=NoModel())
+    r = a.ask("tick my thesis.docx in Documents for deletion")
+    assert [o["name"] for o in r.pending_overrides] == ["thesis.docx"] and "I'd keep" in r.text
+    assert cleanup.list_marks(scanned) == []
+    r = a.ask("I know, I insist. mark it anyway.")            # refers back to the same file
+    assert [o["name"] for o in r.pending_overrides] == ["thesis.docx"]
+    assert cleanup.list_marks(scanned) == []                    # still only the human's y can tick it
+    r = a.ask("delete the .env file in my downloads")
+    assert "can't tick" in r.text and "secret" in r.text and cleanup.list_marks(scanned) == []
+    r = a.ask("tick big_movie.mp4.crdownload")
+    assert "Ticked" in r.text and [m["name"] for m in cleanup.list_marks(scanned)] == ["big_movie.mp4.crdownload"]
+    # Questions are not orders.
+    fake = ScriptedLLM({"content": "It is a duplicate."})
+    b = Agent(ctx, scanned, llm=fake)
+    b.ask("is photo.jpg safe to delete?")
+    assert fake.sent

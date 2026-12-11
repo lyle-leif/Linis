@@ -93,6 +93,53 @@ class FolderSizer:
         self._closed.set()
 
 
+class FolderSummarizer:
+    """"What's inside" summaries of folders, made in the background (daemon threads,
+    like ``FolderSizer``, so quitting never waits for a big folder)."""
+
+    def __init__(self, ctx: Context, workers: int = 2, time_budget: float = 3.0) -> None:
+        self.ctx = ctx
+        self.time_budget = time_budget
+        self._todo: "queue.Queue[str]" = queue.Queue()
+        self._done: dict[str, str] = {}
+        self._asked: set[str] = set()
+        self._closed = threading.Event()
+        for _ in range(workers):
+            threading.Thread(target=self._work, daemon=True).start()
+
+    def _work(self) -> None:
+        from . import contents
+
+        while not self._closed.is_set():
+            try:
+                path = self._todo.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if self._closed.is_set():
+                return
+            try:
+                self._done[path] = contents.summarize_folder(path, time_budget=self.time_budget, ctx=self.ctx).summary
+            except Exception as e:  # a summary must never crash the screen
+                self._done[path] = f"could not look inside: {type(e).__name__}"
+
+    def get(self, path: str) -> str | None:
+        if path in self._done:
+            return self._done[path]
+        if path not in self._asked and not self._closed.is_set():
+            self._asked.add(path)
+            self._todo.put(path)
+        return None
+
+    def wait(self, path: str, timeout: float = 10) -> str | None:
+        end = time.time() + timeout
+        while path not in self._done and time.time() < end:
+            time.sleep(0.02)
+        return self._done.get(path)
+
+    def close(self) -> None:
+        self._closed.set()
+
+
 def _short_reason(blocked: list[str]) -> str:
     text = blocked[0]
     return text.split(" — ")[0] if text.startswith("programming file") or "developer tool" in text else text
@@ -298,8 +345,12 @@ class BrowserState:
     dirs: list[Entry] = field(default_factory=list)
     files: list[Entry] = field(default_factory=list)
     started: float = field(default_factory=time.time)
+    summarizer: FolderSummarizer | None = None
+    file_summaries: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        if self.summarizer is None:
+            self.summarizer = FolderSummarizer(self.ctx)
         self.reload()
         if not self.files and self.dirs:
             self.focus = "dirs"
@@ -399,7 +450,7 @@ class BrowserState:
         e = self.current
         if e is None:
             return ""
-        bits = []
+        bits = [self.summary_of(e)]
         if e.marked and not e.selectable and not e.is_dir:
             bits.append("ticked earlier, but now protected: linis clean will skip it")
         if e.reason:
@@ -409,7 +460,29 @@ class BrowserState:
         if e.confidence and not e.is_dir:
             s = self.conn.execute("SELECT summary FROM suggestions WHERE file_id = ?", (e.file_id,)).fetchone()
             bits.append(f"Linis suggests ({e.confidence}): {s['summary'] if s and s['summary'] else ''}")
-        return "  |  ".join(bits)
+        return "  |  ".join(b for b in bits if b)
+
+    def summary_of(self, e: Entry) -> str:
+        """What's inside the item: files right away (cached), folders from the background."""
+        if e.is_dir:
+            if e.reason and e.reason.startswith("link"):
+                return ""
+            s = self.summarizer.get(e.path) if self.summarizer is not None else None
+            return s if s is not None else "…measuring"
+        if e.path not in self.file_summaries:
+            from . import contents
+
+            try:
+                self.file_summaries[e.path] = contents.summarize_file(e.path, ctx=self.ctx, conn=self.conn).summary
+            except Exception as ex:  # never crash the screen
+                self.file_summaries[e.path] = f"could not summarize: {type(ex).__name__}"
+        return self.file_summaries[e.path]
+
+    def close(self) -> None:
+        """Stop the background workers (they are daemons, so this never blocks)."""
+        self.sizer.close()
+        if self.summarizer is not None:
+            self.summarizer.close()
 
     def load_preview(self) -> None:
         from . import summarize
