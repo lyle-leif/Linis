@@ -49,6 +49,7 @@ A single user: a CS student and developer on Windows 11 with ~18 git repos sprea
 | S10 | Cloud-only OneDrive placeholders are never opened (no hidden downloads) and **never deleted in Phase 1**: they would go to OneDrive's online recycle bin, not the Windows one, so local Undo could not restore them. |
 | S11 | **Code folders without git** (containing `package.json`, `pyproject.toml`, `requirements.txt`, `platformio.ini`, `Cargo.toml`, `go.mod`, `*.sln`, `*.csproj`, `pom.xml`, `build.gradle`, `CMakeLists.txt`, `Makefile`) are never auto-suggested; marking a file inside one by hand shows a warning. |
 | S12 | **Programming files are hard-protected anywhere** (not only inside projects): source/config/project-data extensions and the setup files of developer tools (editors, runtimes, compilers, databases, CLIs). They can't be marked, moved, deleted or sent to the AI. Parts of saved web pages are exempt. |
+| S13 | **`linis storage` is read-only.** It reads sizes and dates only (never file contents), never follows links, reports space actually used on disk, and its hints are plain text pointing to Windows' or the app's own tools. Linis never cleans AppData, Windows or Program Files. |
 
 ## 5. Phases
 

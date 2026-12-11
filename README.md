@@ -34,7 +34,7 @@ linis undo          # changed your mind? restores the last clean
 
 | Group | Commands |
 |---|---|
-| Look (read-only) | `scan`, `status`, `projects`, `files`, `dupes`, `show <id>`, `explain <id>` |
+| Look (read-only) | `scan`, `status`, `projects`, `files`, `dupes`, `show <id>`, `explain <id>`, `storage` |
 | Decide | `quick`, `review [--ai]`, `mark <id…>`, `unmark <id…>`, `keep <id…>` / `keep --pattern "*.psd"` |
 | Act | `clean [--dry-run]`, `undo [batch]`, `history`, `move <id> <folder>` |
 | Settings | `config folders list/add/remove/reset`, `config rules`, `config set <rule> <value>`, `info` |
@@ -45,6 +45,12 @@ Every suggestion has a **confidence** level:
 - ●○○ **low:** big and old. Shown only with `linis files --all`.
 
 Personal files (documents, photos, videos), recent files and important-sounding names (resume, thesis, receipt …) are never pre-ticked.
+
+## Where is my disk space going?
+
+`linis storage` measures the whole drive and explains the big items in plain words: Temp files, app caches, game data, Windows, installed apps. It is **read-only** (sizes and dates only, no file contents are read) and shows space really used on disk, so sparse files such as Google Play Games' disk image aren't over-counted. The first run takes about 2 minutes; the report is saved and reused for a day (`--refresh` measures again). Look inside any folder with `linis storage --in <folder>`.
+
+Linis does not clean AppData itself (apps keep settings there). The report points to Windows' own tools instead, such as Settings > System > Storage > Temporary files.
 
 ## Optional: AI summaries (local)
 

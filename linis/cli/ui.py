@@ -6,6 +6,8 @@ delete prompts, so those two colours always mean something.
 
 from __future__ import annotations
 
+import sys
+
 from rich.console import Console
 from rich.theme import Theme
 
@@ -21,6 +23,13 @@ THEME = Theme(
         "path": "grey82",
     }
 )
+
+# A screen or pipe with a legacy code page must never crash a command over one character.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="replace")
+    except (AttributeError, OSError, ValueError):
+        pass
 
 console = Console(theme=THEME, highlight=False)
 
