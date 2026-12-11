@@ -38,13 +38,14 @@ def _f(path: str | os.PathLike[str]) -> str:
 
 class Api:
     def __init__(self, ctx: Context, *, opener: Callable[[str], None] | None = None,
-                 uninstall_kwargs: dict | None = None) -> None:
+                 uninstall_kwargs: dict | None = None, force_kwargs: dict | None = None) -> None:
         self._ctx = ctx
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="linis-gui")
         self._conn = None
         self._agent = None
         self._opener = opener or (lambda t: os.startfile(t))  # noqa: S606 - checked in open_target
         self._uninstall_kwargs = uninstall_kwargs or {}
+        self._force_kwargs = force_kwargs or {}     # tests: fake elevate / reg for force_remove.run
 
     # ------------------------------------------------------------------ plumbing
     def _run(self, fn: Callable[[], Any]) -> dict:
@@ -172,9 +173,18 @@ class Api:
             return {"measured_at": rep.created_at, "total": sum(a.total for a in rep.apps),
                     "apps": [{"name": a.name, "publisher": a.publisher, "version": a.version, "total": a.total,
                               "program": a.install_size, "data": a.data_size, "last_active": a.last_active,
-                              "protected": a.protected, "hint": a.hint, "can_uninstall": a.can_uninstall}
+                              "protected": a.protected, "hint": a.hint, "can_uninstall": a.can_uninstall,
+                              **self._flags(a)}
                              for a in rep.apps]}
         return self._run(go)
+
+    @staticmethod
+    def _flags(a: apps.App) -> dict:
+        """dev_tool: removable only after the user types its exact name. hard_block: never removable.
+        can_force: Force remove may be offered (only after the official uninstaller failed)."""
+        block = apps.hard_block(a)
+        return {"dev_tool": apps.is_dev_tool(a), "hard_block": block, "can_force": block is None,
+                "has_uninstaller": bool(a.uninstall)}
 
     @staticmethod
     def _lo(items) -> list[dict]:
@@ -191,23 +201,96 @@ class Api:
                     "work": [{"path": w, "size": s} for lo in targets if lo.ok for w, s in lo.work],
                     "targets": self._lo(targets), "cache": self._lo(cache),
                     "cache_total": sum(c.size for c in cache if c.ok),
-                    "running": [exe for _, exe in apps.running_in(apps.app_folders(a))]}
+                    "running": [exe for _, exe in apps.running_in(apps.app_folders(a))],
+                    **self._flags(a)}
         return self._run(go)
 
     def app_is_installed(self, name: str) -> dict:
         return self._run(lambda: {"installed": apps.still_installed(self._ctx, name)})
 
-    def app_uninstall(self, name: str) -> dict:
+    def app_uninstall(self, name: str, typed_name: str = "") -> dict:
         def go():
             _, a = self._app(name)
-            if a.protected:
+            block = apps.hard_block(a)
+            if block:
+                raise GuiError(f"Linis won't uninstall {a.name}: {block}.")
+            dev = apps.is_dev_tool(a)
+            if dev and str(typed_name or "").strip() != a.name:
+                raise GuiError(f"Linis won't uninstall {a.name} unless you type its exact name ({a.name}): "
+                               "it's a programming tool, and your code projects may stop working. "
+                               "Nothing was changed.")
+            if a.protected and not dev:
                 raise GuiError(f"Linis won't uninstall {a.name}: {a.protected}.")
             if not apps.still_installed(self._ctx, a.name):
                 raise GuiError(f"Windows no longer lists {a.name} under that exact name (it may have updated). "
                                "Nothing was changed. Refresh the app list and try again.")
-            audit.log(self._ctx, "gui_uninstall", app=a.name)
-            res = apps.uninstall(self._ctx, a, **self._uninstall_kwargs)
+            audit.log(self._ctx, "gui_uninstall", app=a.name, dev_tool=dev)
+            res = apps.uninstall(self._ctx, a, allow_dev_tool=dev, **self._uninstall_kwargs)
             return {"started": res.started, "gone": res.gone, "message": res.message}
+        return self._run(go)
+
+    # ------------------------------------------------------------------ force remove
+    # Never the first choice: the page offers it only after the app's own uninstaller
+    # failed, didn't start, or left the app installed. force_remove re-checks everything.
+    @staticmethod
+    def _force():
+        from linis.core import force_remove
+
+        return force_remove
+
+    @staticmethod
+    def _pairs(items) -> list[dict]:
+        return [{"path": str(p), "size": int(s or 0)} for p, s in (items or [])]
+
+    def force_plan(self, name: str) -> dict:
+        def go():
+            fr = self._force()
+            rep, a = self._app(name)
+            fp = fr.plan(self._ctx, a, report=rep)
+            return {"name": a.name, "app": fp.app, "program_folder": fp.program_folder,
+                    "items": [{"path": i.path, "size": int(i.size or 0), "kind": i.kind, "ok": bool(i.ok),
+                               "reason": i.reason or ""} for i in fp.items],
+                    "work": self._pairs(fp.work), "registry_key": fp.registry_key,
+                    "running": [os.path.basename(str(r)) or str(r) for r in (fp.running or [])],
+                    "needs_admin": bool(fp.needs_admin), "blocked": fp.blocked,
+                    "typed_name_required": bool(fp.typed_name_required), "total": int(fp.total or 0),
+                    "too_big": self._pairs(fp.too_big), "free_now": self._free(), **self._flags(a)}
+        return self._run(go)
+
+    def force_remove(self, name: str, typed_name: str = "", confirm: str = "") -> dict:
+        def go():
+            fr = self._force()
+            rep, a = self._app(name)
+            block = apps.hard_block(a)                       # checked here too, whatever the page sent
+            if block:
+                raise GuiError(f"Linis won't remove {a.name}, not even by force: {block}.")
+            typed = str(typed_name or "").strip()
+            if apps.is_dev_tool(a) and typed != a.name:
+                raise GuiError(f"Type {a.name} exactly to force remove it (it's a programming tool; your code "
+                               "projects may stop working). Nothing was changed.")
+            procs = apps.running_in(apps.app_folders(a))
+            if procs:
+                raise GuiError(f"{a.name} is running ({', '.join(os.path.basename(e) for _, e in procs[:5])}). "
+                               "Close it first. Nothing was changed.")
+            before = self._free()
+            audit.log(self._ctx, "gui_force_remove", app=a.name)
+            try:
+                res = fr.run(self._ctx, self.conn, a, typed_name=typed,
+                             confirm_delete=str(confirm or "").strip().lower() == CONFIRM_WORD,
+                             report=rep, **self._force_kwargs)
+            except fr.ForceRefused as e:
+                raise GuiError(str(e)) from None
+            if not res.cancelled and not apps.still_installed(self._ctx, a.name):
+                cached = apps.load(self._ctx)                # drop it from the saved list (no full re-measure)
+                if cached is not None:
+                    cached.apps = [x for x in cached.apps if x.name != a.name]
+                    apps.save(self._ctx, cached)
+            return {"batch_id": res.batch_id, "moved": self._pairs(res.moved),
+                    "permanent": self._pairs(res.permanent),
+                    "skipped": [{"path": str(p), "reason": str(r)} for p, r in (res.skipped or [])],
+                    "registry_removed": bool(res.registry_removed), "cancelled": bool(res.cancelled),
+                    "message": res.message, "moved_bytes": sum(int(s or 0) for _, s in (res.moved or [])),
+                    "free_before": before, "free_after": self._free()}
         return self._run(go)
 
     def _leftover_items(self, name: str, mode: str) -> tuple[apps.App, list[tuple[str, int]], list[apps.Leftover]]:
@@ -422,7 +505,8 @@ class Api:
                    "tables": [{"title": t.title, "columns": list(t.columns), "rows": [[str(c) for c in row]
                                                                                     for row in t.rows]}
                               for t in (r.tables or [])],
-                   "pending_action": ({"kind": pa.kind, "app": pa.app, "target": pa.target, "summary": pa.summary}
+                   "pending_action": ({"kind": pa.kind, "app": pa.app, "target": pa.target, "summary": pa.summary,
+                                       "needs_typed_name": bool(getattr(pa, "needs_typed_name", False))}
                                       if pa is not None else None),
                    "overrides": [dict(o) for o in (r.pending_overrides or [])],
                    "model": r.model, "pending_clean": bool(r.pending_clean), "pending_undo": r.pending_undo}

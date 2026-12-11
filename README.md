@@ -97,7 +97,14 @@ Then it starts the app's **own official uninstaller** (you click through it), wa
 
 Space only comes back when items leave the Recycle Bin, so Linis then offers to permanently delete **only its own items** from the bin (typed `delete`, never the whole bin). Kept them? Later: *"empty CapCut leftovers"* or `linis bin empty --linis-only`. Uninstalling can't be undone with `linis undo`; leftovers can, while they're in the bin.
 
-Programming tools (S12) and Windows parts, drivers and shared runtimes are never offered.
+**Force remove.** If an app's own uninstaller won't start, fails, or leaves the app still listed, Linis offers **Force remove** (desktop app, `linis apps uninstall <name> --force`, or say *"force remove CapCut"*). It never offers it first. It:
+- moves the program folder, the app's data and its shortcuts to the Recycle Bin, and keeps your own work (Projects, Saves…);
+- saves a backup of Windows' uninstall entry, then removes the entry;
+- records everything as one batch, so `linis undo` puts the files back and restores the entry.
+
+Apps in Program Files need the normal Windows admin prompt. Declining it changes nothing.
+
+**Programming tools** (Python, VS Code, Node.js, Git) can be removed only after you type the app's exact name, because your code projects may stop working. **Windows parts, drivers and shared runtimes** are never removed, not even by force.
 
 ### The chat does it, or tells you why not
 

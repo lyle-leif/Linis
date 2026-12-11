@@ -33,12 +33,28 @@ Sizes are bytes (int). Times are unix seconds (float) or null.
 - `folder(path)` returns `{"path", "parent", "summary", "size", "items": [{"name", "path", "is_dir", "size", "summary", "can_clean", "estimated"}]}`. Read-only. Folders come first, biggest first.
 
 ## Apps
-- `apps_list(refresh=false)` returns `{"measured_at", "total", "apps": [{"name", "publisher", "version", "total", "program", "data", "last_active", "protected", "hint", "can_uninstall"}]}`
-- `app_plan(name)` returns `{"name", "total", "program", "data", "protected", "hint", "can_uninstall", "work": [{"path", "size"}], "targets": [{"path", "size", "ok", "reason"}], "cache": [{"path", "size", "ok", "reason"}], "cache_total", "running": ["exe"]}`
-- `app_uninstall(name)` starts the app's OWN uninstaller and waits up to 5 minutes for Windows to drop it. Returns `{"started", "gone", "message"}`. It refuses protected apps, and refuses an app no longer listed under that exact name.
+- `apps_list(refresh=false)` returns `{"measured_at", "total", "apps": [{"name", "publisher", "version", "total", "program", "data", "last_active", "protected", "hint", "can_uninstall", "dev_tool", "hard_block", "can_force", "has_uninstaller"}]}`
+  - `dev_tool` (bool): a programming tool (Python, VS Code, Node, Git...). It can be removed only after the user types the app's exact name; `can_uninstall` stays false for it.
+  - `hard_block` (string or null): why the app can never be removed, not even by force (Windows parts, drivers, shared runtimes).
+  - `can_force` (bool): `hard_block` is null. Force remove may be offered, but only after the official uninstaller failed, didn't start, or left the app installed (or when the app has no uninstaller).
+  - `has_uninstaller` (bool): Windows lists an uninstall command for it.
+- `app_plan(name)` returns `{"name", "total", "program", "data", "protected", "hint", "can_uninstall", "dev_tool", "hard_block", "can_force", "has_uninstaller", "work": [{"path", "size"}], "targets": [{"path", "size", "ok", "reason"}], "cache": [{"path", "size", "ok", "reason"}], "cache_total", "running": ["exe"]}`
+- `app_uninstall(name, typed_name="")` starts the app's OWN uninstaller and waits up to 5 minutes for Windows to drop it. Returns `{"started", "gone", "message"}`. It refuses hard-blocked and other protected apps, and refuses an app no longer listed under that exact name. A programming tool is allowed only when `typed_name` equals the app's exact name (case-sensitive, surrounding spaces ignored). A cancelled uninstaller (admin prompt declined) returns `started: true, gone: false`.
 - `app_is_installed(name)` returns `{"installed": bool}`
 - `leftovers(name, mode)` takes mode `all`, `keep_work` or `cache`. It returns a preview only, `{"items": [{"path", "size"}], "total", "too_big": [{"path", "size"}], "evict_bytes", "bin_off", "running": ["exe"], "kept": [{"path", "reason"}]}`. Modes `all` and `keep_work` return an error while the app is still installed. Mode `cache` returns an error while the app is running.
 - `move_leftovers(name, mode, confirm="")` repeats every check, then moves the items to the Recycle Bin. Items too big for the bin are deleted permanently only when `confirm == "delete"`; otherwise they are skipped. Returns `{"batch_id", "moved": [{"path", "size"}], "permanent": [...], "skipped": [{"path", "reason"}], "moved_bytes", "free_before", "free_after"}`
+
+### Force remove
+Never the first choice. The page offers it (a secondary "Force remove…" button) only after
+`app_uninstall` didn't start, failed, or the app is still installed, and never when `can_force` is false.
+The page sends only the app name and the words the user typed, never paths.
+
+- `force_plan(name)` is read-only. Returns
+  `{"name", "app", "program_folder", "items": [{"path", "size", "kind": "program"|"data"|"shortcut", "ok", "reason"}], "work": [{"path", "size"}], "registry_key", "running": ["exe"], "needs_admin", "blocked", "typed_name_required", "total", "too_big": [{"path", "size"}], "free_now", "dev_tool", "hard_block", "can_force", "has_uninstaller"}`.
+  `work` is the user's own work that stays. `items` with `ok: false` are kept (with `reason`). `needs_admin`: Windows will show its admin prompt. `blocked`: the reason it can't be force removed.
+- `force_remove(name, typed_name="", confirm="")` recomputes everything and re-checks it (hard block, app running, exact typed name for programming tools, nothing to do), then moves the items to the Recycle Bin and removes Windows' uninstall entry (a backup is saved so Undo can restore it). Items in `too_big` are deleted permanently only when `confirm == "delete"`. Returns
+  `{"batch_id", "moved": [{"path", "size"}], "permanent": [...], "skipped": [{"path", "reason"}], "registry_removed", "cancelled", "message", "moved_bytes", "free_before", "free_after"}`.
+  `cancelled: true` means the admin prompt was declined and nothing was changed. A refusal returns `{"error"}` and nothing was changed.
 
 ## Recycle Bin (Linis's own items only)
 - `bin_list()` returns `{"batches": [{"id", "label", "started_at", "items", "bytes"}]}`
@@ -58,11 +74,13 @@ Sizes are bytes (int). Times are unix seconds (float) or null.
 - `scan()` can take minutes. Returns `{"files", "seconds", "suggestions"}`
 
 ## Chat
-`chat(text)` returns `{"text", "tables": [{"title", "columns", "rows"}], "pending_action": {"kind", "app", "target", "summary"} | null, "overrides": [{"id", "name", "evidence"}], "model"}`
+`chat(text)` returns `{"text", "tables": [{"title", "columns", "rows"}], "pending_action": {"kind", "app", "target", "summary", "needs_typed_name"} | null, "overrides": [{"id", "name", "evidence"}], "model"}`
 
 The UI acts on `pending_action`, and every action asks first:
 - `remove_app` opens the Apps removal wizard for `app`.
+- `remove_app` with `needs_typed_name` (a programming tool) opens the same wizard; it asks for the exact name before the uninstaller starts.
 - `clear_cache` opens the wizard in cache mode.
+- `force_remove` ("force remove CapCut") opens the wizard at the Force remove step (`force_plan` first, then `force_remove` after the user's click and typed words).
 - `open` confirms, then calls `open_target`.
 - `scan`, `quick`, `clean` and `undo` call the methods above after a confirm dialog. `clean` shows `clean_preview` first.
 - `empty_leftovers` opens the Recycle Bin page filtered to `app`.

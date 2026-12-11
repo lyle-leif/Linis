@@ -85,7 +85,7 @@ def test_leftovers_need_the_app_gone_first(api, home):
 def test_full_flow_keep_work(api, home):
     api.apps_list(True)
     r = api.app_uninstall("Zeta Video Editor")
-    assert r["started"] and r["gone"] and api.removed == ["zeta-uninstall.exe"]
+    assert r["started"] and r["gone"] and api.removed == [["zeta-uninstall.exe"]]
     prev = api.leftovers("Zeta Video Editor", "keep_work")
     assert prev["total"] > 0 and not prev["too_big"]
     m = api.move_leftovers("Zeta Video Editor", "keep_work")

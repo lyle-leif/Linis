@@ -73,7 +73,7 @@ def test_keep_work_removes_app_but_keeps_projects(ctx, conn, home, monkeypatch, 
     calls = _uninstaller_removes(home, monkeypatch)
     ask = Script("2", "y", "")          # keep work, move leftovers, don't purge
     app_removal.remove_app_flow(ctx, conn, "zeta", ask=ask)
-    assert calls == ["zeta-uninstall.exe"]
+    assert calls == [["zeta-uninstall.exe"]]
     data = home / "AppData" / "Local" / "ZetaVideo"
     assert (data / "User Data" / "Projects" / "wedding" / "clip.mp4").exists()
     assert not (data / "GPUCache").exists() and not (data / "User Data" / "Cache").exists()

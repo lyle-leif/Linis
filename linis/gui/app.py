@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from linis import __version__
 from linis.core.config import Context
 
 WEB = Path(__file__).with_name("web")
@@ -26,7 +25,7 @@ def run(ctx: Context, *, debug: bool = False) -> None:
     index = WEB / "index.html"
     if not index.is_file():
         raise SystemExit(f"The app's page is missing: {index}")
-    webview.create_window(f"Linis {__version__}" + (" · sandbox" if ctx.sandbox else ""), url=index.as_uri(),
+    webview.create_window("Linis" + (" · sandbox" if ctx.sandbox else ""), url=index.as_uri(),
                           js_api=api, width=1280, height=820, min_size=(1000, 640),
                           background_color="#000000", text_select=True)
     try:

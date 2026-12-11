@@ -87,7 +87,7 @@ def test_msi_modify_becomes_remove():
     a = apps.App("X", uninstall="MsiExec.exe /I{11111111-2222-3333-4444-555555555555}")
     assert apps.uninstall_command(a) == ["msiexec.exe", "/x", "{11111111-2222-3333-4444-555555555555}"]
     b = apps.App("Y", uninstall='"C:\\Program Files\\Y\\unins000.exe"')
-    assert apps.uninstall_command(b) == '"C:\\Program Files\\Y\\unins000.exe"'
+    assert apps.uninstall_command(b, exists=lambda p: True) == ["C:\\Program Files\\Y\\unins000.exe"]
 
 
 def test_uninstall_refuses_protected_and_never_runs_in_sandbox(ctx, report):
@@ -109,7 +109,7 @@ def test_uninstall_runs_official_uninstaller_and_reports_leftovers(ctx, home, re
         return 0
 
     res = apps.uninstall(ctx, by_name(report, "Zeta Video Editor"), runner=fake_uninstaller)
-    assert ran == ['"C:\\fake\\zeta-uninstall.exe"']
+    assert ran == [["C:\\fake\\zeta-uninstall.exe"]]
     assert res.started and res.gone
     assert {Path(f).name for f, _ in res.leftovers} >= {"ZetaVideo"}
     # Linis itself deleted nothing.
@@ -183,7 +183,9 @@ def test_chat_app_questions_are_answered_by_code(ctx, conn, home):
     a = Agent(ctx, conn, llm=NoModel())
     r = a.ask("uninstall zeta video editor")
     assert r.pending_action.kind == "remove_app" and r.pending_action.app == "Zeta Video Editor"
-    r = a.ask("uninstall python")
-    assert "can't uninstall" in r.text and r.pending_action is None
+    r = a.ask("uninstall python")              # programming tool: allowed, but only after the typed name
+    assert r.pending_action.kind == "remove_app" and r.pending_action.needs_typed_name
+    r = a.ask("uninstall visual c++")          # shared runtime: never, not even by force
+    assert r.pending_action is None and "can't" in r.text
     r = a.ask("uninstall photoshop")
     assert "can't find" in r.text

@@ -11,6 +11,12 @@ Used by ``linis apps uninstall`` and by the chat ("delete CapCut").
 4. Offer to permanently delete ONLY those items from the bin (typed ``delete``), because the
    space only comes back then.
 5. Report the real free space before and after.
+
+Force remove (``force_flow``) is never the first choice: it's offered only after the app's own
+uninstaller failed, didn't start, or left the app installed (or with ``linis apps uninstall --force``).
+It moves the program folder, data and shortcuts to the Recycle Bin and removes Windows' uninstall
+entry (with a backup), after your y. Programming tools need their exact name typed first; Windows
+parts, drivers and shared runtimes are never removed.
 """
 
 from __future__ import annotations
@@ -196,6 +202,18 @@ def report_space(before: int, path: str, still_in_bin: int) -> None:
         console.print(f"0 B freed yet. {human_size(still_in_bin)} is in the Recycle Bin.")
 
 
+def _typed_name(ask: Ask, app: apps.App, what: str = "remove") -> bool:
+    """Programming tools: the user must type the app's exact name (with the warning first)."""
+    console.print(f"[danger]{escape(app.name)} is a programming tool. Your code projects may use it; they can "
+                  f"stop working if you {what} it.[/]")
+    typed = ask(f"Type [bold]{escape(app.name)}[/] exactly to continue, or press Enter to cancel: ").strip()
+    if typed != app.name:
+        console.print(f"[warn]Linis won't uninstall {escape(app.name)} unless you type its exact name.[/] "
+                      "Nothing changed.")
+        return False
+    return True
+
+
 def remove_app_flow(ctx, conn, name: str, *, mode: str | None = None, ask: Ask = _ask) -> None:
     """The whole removal, every destructive step after the human's answer."""
     rep, app = _find(ctx, name)
@@ -204,10 +222,24 @@ def remove_app_flow(ctx, conn, name: str, *, mode: str | None = None, ask: Ask =
         console.print(f"[warn]{'Several apps match' if found else 'No installed app matches'} {escape(name)!r}.[/] "
                       + (", ".join(escape(a.name) for a in found[:8]) if found else "See them with  linis apps"))
         return
-    if app.protected and (mode != "cache" or "no uninstaller" not in app.protected):
-        what = "touch" if mode == "cache" else "uninstall"
-        console.print(f"[warn]🔒 Linis won't {what} {escape(app.name)}: {escape(app.protected)}.[/]")
+    block = apps.hard_block(app)
+    dev = apps.is_dev_tool(app) and not block
+    if mode == "cache":
+        if app.protected and "no uninstaller" not in app.protected:
+            console.print(f"[warn]🔒 Linis won't touch {escape(app.name)}: {escape(app.protected)}.[/]")
+            return
+    elif block:
+        console.print(f"[warn]🔒 Linis won't uninstall {escape(app.name)}: {escape(block)}.[/]")
         return
+    elif dev:
+        if not _typed_name(ask, app):
+            return
+    elif app.protected:
+        console.print(f"[warn]Linis can't start an uninstaller for {escape(app.name)}: {escape(app.protected)}.[/] "
+                      "Nothing was changed.")
+        _offer_force(ctx, conn, app, rep, ask)
+        return
+    typed = app.name if dev and mode != "cache" else ""
     targets = apps.removal_targets(ctx, app, report=rep)
     cache = apps.removal_targets(ctx, app, cache_only=True, report=rep)
     has_work = any(lo.work for lo in targets if lo.ok)
@@ -220,10 +252,14 @@ def remove_app_flow(ctx, conn, name: str, *, mode: str | None = None, ask: Ask =
         if mode is None:
             console.print("[muted]Cancelled. Nothing changed.[/]")
             return
+        if mode == "cache" and app.protected and "no uninstaller" not in app.protected:
+            console.print(f"[warn]🔒 Linis won't touch {escape(app.name)}'s cache: {escape(app.protected)}.[/]")
+            return
     if mode == "cache":
         return clear_cache_flow(ctx, conn, app, cache, ask)
-    if not app.can_uninstall:
-        console.print(f"[warn]{escape(app.name)} has no uninstaller Linis can start: {escape(app.protected or '')}[/]")
+    if not app.uninstall:
+        console.print(f"[warn]{escape(app.name)} has no uninstaller Linis can start.[/] Nothing was changed.")
+        _offer_force(ctx, conn, app, rep, ask, typed)
         return
     if not apps.still_installed(ctx, app.name):
         console.print(f"[warn]Windows no longer lists {escape(app.name)} under that exact name (it may have "
@@ -232,13 +268,14 @@ def remove_app_flow(ctx, conn, name: str, *, mode: str | None = None, ask: Ask =
     before = _free(targets[0].path if targets else str(ctx.home))
     console.print(f"[silver]Uninstalling {escape(app.name)}… follow the uninstaller's window.[/]")
     with console.status("[silver]Waiting for the uninstaller to finish (up to 5 minutes)…"):
-        res = apps.uninstall(ctx, app)
+        res = apps.uninstall(ctx, app, allow_dev_tool=True) if dev else apps.uninstall(ctx, app)
     if res.started and not res.gone:
         ask("[warn]Press Enter when the uninstaller window has closed.[/] ")
         res.gone = not apps.still_installed(ctx, app.name)
     if not res.started or not res.gone:
         console.print(f"[warn]{escape(res.message if not res.started else app.name + ' is still installed')}.[/] "
                       "Nothing else was deleted.")
+        _offer_force(ctx, conn, app, rep, ask, typed)
         return
     console.print(f"[ok]{escape(app.name)} was uninstalled.[/]")
     targets = apps.removal_targets(ctx, app, report=rep)      # re-measure: the uninstaller may have removed some
@@ -259,6 +296,123 @@ def remove_app_flow(ctx, conn, name: str, *, mode: str | None = None, ask: Ask =
         in_bin = 0
     report_space(before, targets[0].path if targets else str(ctx.home), in_bin)
     apps.save(ctx, apps.build_report(ctx))
+
+
+def _offer_force(ctx, conn, app: apps.App, rep, ask: Ask, typed_name: str = "") -> None:
+    """After the official uninstaller failed / didn't start / left the app installed."""
+    if apps.hard_block(app):
+        return
+    if _yes(ask, f"Force remove {app.name} instead? (Linis shows you everything first)"):
+        force_flow(ctx, conn, app, rep=rep, ask=ask, typed_name=typed_name)
+    else:
+        console.print(f"[muted]OK. You can run  linis apps uninstall \"{escape(app.name)}\" --force  later.[/]")
+
+
+_KIND = {"program": "program", "data": "data", "shortcut": "shortcut"}
+
+
+def force_plan_text(fp, app: apps.App) -> None:
+    ok = [i for i in fp.items if i.ok]
+    kept = [i for i in fp.items if not i.ok]
+    console.print(f"[title]Force remove {escape(app.name)}[/]  [muted]({human_size(fp.total)})[/]")
+    console.print("[muted]Its own uninstaller is skipped. Everything below goes to the Recycle Bin, so Undo can "
+                  "bring it back.[/]")
+    for i in ok:
+        console.print(f"  {human_size(i.size):>10}  [muted]{_KIND.get(i.kind, i.kind):<8}[/] ", Text(i.path, style="path"))
+    if fp.registry_key:
+        console.print("  [muted]registry  Windows' uninstall entry (a backup is saved so Undo can restore it)[/]")
+    if fp.work:
+        console.print(f"[ok]Your projects stay ({human_size(sum(s for _, s in fp.work))}):[/]")
+        for w, s in fp.work:
+            console.print(f"  {human_size(s):>10}  ", Text(w, style="path"))
+    if kept:
+        console.print("[muted]Linis won't touch:[/]")
+        for i in kept:
+            console.print(f"  [muted]{'kept':>10}  [/]", Text(i.path, style="muted"), Text(f"  ({i.reason})", style="muted"))
+    if fp.needs_admin:
+        console.print("[warn]Windows will ask for admin permission (it's in Program Files).[/]")
+
+
+def force_flow(ctx, conn, app: apps.App | str, *, rep=None, ask: Ask = _ask, typed_name: str = ""):
+    """Force remove: plan, y/N, typed name for programming tools, typed delete for what can't fit the bin.
+
+    ``typed_name``: the exact name the user already typed earlier in the same flow (not asked twice)."""
+    from linis.core import force_remove as fr
+
+    if isinstance(app, str):
+        rep, found = _find(ctx, app)
+        if found is None:
+            many = apps.find(rep, app)
+            console.print(f"[warn]{'Several apps match' if many else 'No installed app matches'} {escape(app)!r}.[/] "
+                          + (", ".join(escape(a.name) for a in many[:8]) if many else "See them with  linis apps"))
+            return None
+        app = found
+    block = apps.hard_block(app)
+    if block:
+        console.print(f"[warn]🔒 Linis won't remove {escape(app.name)}, not even by force: {escape(block)}.[/]")
+        return None
+    fp = fr.plan(ctx, app, report=rep)
+    if fp.blocked:
+        console.print(f"[warn]🔒 Linis won't force remove {escape(app.name)}: {escape(fp.blocked)}.[/]")
+        return None
+    if fp.running:
+        console.print(f"[warn]{escape(app.name)} is running. Close these, then try again:[/]")
+        for exe in fp.running[:10]:
+            console.print("  ", Text(str(exe), style="path"))
+        return None
+    if not [i for i in fp.items if i.ok] and not fp.registry_key:
+        console.print(f"[ok]Nothing of {escape(app.name)} is left for Linis to remove.[/]")
+        return None
+    force_plan_text(fp, app)
+    typed = typed_name.strip() if typed_name and typed_name.strip() == app.name else ""
+    if (fp.typed_name_required or apps.is_dev_tool(app)) and not typed:
+        console.print(f"[danger]{escape(app.name)} may be used by your code projects; they can stop working.[/]")
+        typed = ask(f"Type [bold]{escape(app.name)}[/] exactly to continue, or press Enter to cancel: ").strip()
+        if typed != app.name:
+            console.print("[muted]Cancelled. Nothing changed.[/]")
+            return None
+    if not _yes(ask, f"Force remove {app.name} ({human_size(fp.total)} to the Recycle Bin)?"):
+        console.print("[muted]Cancelled. Nothing changed.[/]")
+        return None
+    confirm_delete = False
+    if fp.too_big:
+        console.print(f"[danger]{human_size(sum(s for _, s in fp.too_big))} is too big for the Recycle Bin, so this "
+                      "part would be deleted PERMANENTLY — no undo:[/]")
+        for p, s in fp.too_big:
+            console.print(f"  {human_size(s):>10}  ", Text(p, style="path"))
+        confirm_delete = _typed_delete(ask, "Delete it permanently?")
+        if not confirm_delete:
+            console.print("[muted]Those stay where they are.[/]")
+    where = fp.program_folder or next((i.path for i in fp.items if i.ok), None) or str(ctx.home)
+    before = _free(where)
+    console.print(f"[silver]Force removing {escape(app.name)}…[/]")
+    try:
+        res = fr.run(ctx, conn, app, typed_name=typed, confirm_delete=confirm_delete, report=rep)
+    except fr.ForceRefused as e:
+        console.print(f"[warn]{escape(str(e))}[/]")
+        return None
+    if res.cancelled:
+        console.print("[warn]You declined the admin prompt. Nothing was changed.[/]")
+        return res
+    for p, s in res.moved:
+        console.print(f"[ok]→ Recycle Bin[/] {human_size(s):>10}  ", Text(p, style="path"))
+    for p, s in res.permanent:
+        console.print(f"[danger]✗ deleted permanently[/] {human_size(s):>10}  ", Text(p, style="path"))
+    for p, why in res.skipped:
+        console.print("[warn]skipped[/] ", Text(p, style="path"), Text(f"  — {why}", style="muted"))
+    if res.registry_removed:
+        console.print("[ok]Removed Windows' uninstall entry[/] [muted](a backup is saved; Undo restores it)[/]")
+    if res.message:
+        console.print(escape(res.message))
+    label = f"{app.name} files"
+    if res.batch_id:
+        offer_purge(ctx, conn, res, label, ask)
+    in_bin = sum(s for _, s in res.moved)
+    if res.batch_id and cleanup_status(conn, res.batch_id) in ("purged", "partly_purged"):
+        in_bin = 0
+    report_space(before, where, in_bin)
+    apps.save(ctx, apps.build_report(ctx))
+    return res
 
 
 def cleanup_status(conn, batch_id: int) -> str | None:

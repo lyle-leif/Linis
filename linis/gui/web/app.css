@@ -127,7 +127,7 @@ code {
 
 .main { overflow: auto; min-width: 0; position: relative; }
 .page { padding: 28px 32px 48px; max-width: 1400px; margin: 0 auto; }
-.page[hidden] { display: none; }
+[hidden] { display: none !important; }   /* `hidden` always wins over display rules */
 .page-head {
   display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
   margin-bottom: 20px;
@@ -413,6 +413,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); width
 .modal .scroll { max-height: 260px; overflow: auto; }
 .modal label.typed { display: grid; gap: 6px; margin-top: 10px; font-size: 13px; }
 .modal label.typed input { width: 220px; font-family: var(--mono); }
+.modal label.typed input.wide { width: min(100%, 420px); }
 .total-line { display: flex; justify-content: space-between; padding: 10px 2px 0; font-variant-numeric: tabular-nums; font-weight: 600; }
 
 .steps { display: flex; gap: 6px; padding: 0 22px 8px; flex-wrap: wrap; list-style: none; margin: 0; }

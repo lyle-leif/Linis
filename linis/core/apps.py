@@ -79,6 +79,7 @@ class App:
     last_active: float | None = None       # newest change in its data folders
     protected: str | None = None           # why Linis won't offer to uninstall it
     hint: str | None = None
+    reg_key: str = ""                      # e.g. HKCU\Software\...\Uninstall\CapCut (for force remove)
 
     @property
     def data_size(self) -> int:
@@ -121,9 +122,11 @@ def _from_registry() -> list[App]:
 
     key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
     out: dict[str, App] = {}
-    for hive, view, scope in ((winreg.HKEY_LOCAL_MACHINE, winreg.KEY_WOW64_64KEY, "machine"),
-                              (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_WOW64_32KEY, "machine"),
-                              (winreg.HKEY_CURRENT_USER, 0, "user")):
+    for hive, view, scope, prefix in (
+            (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_WOW64_64KEY, "machine", "HKLM\\" + key),
+            (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_WOW64_32KEY, "machine",
+             "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall"),
+            (winreg.HKEY_CURRENT_USER, 0, "user", "HKCU\\" + key)):
         try:
             root = winreg.OpenKey(hive, key, 0, winreg.KEY_READ | view)
         except OSError:
@@ -131,7 +134,8 @@ def _from_registry() -> list[App]:
         with root:
             for i in range(winreg.QueryInfoKey(root)[0]):
                 try:
-                    with winreg.OpenKey(root, winreg.EnumKey(root, i)) as k:
+                    sub = winreg.EnumKey(root, i)
+                    with winreg.OpenKey(root, sub) as k:
                         def v(name, default=""):
                             try:
                                 return winreg.QueryValueEx(k, name)[0]
@@ -150,7 +154,8 @@ def _from_registry() -> list[App]:
                                   install_location=loc, uninstall=str(v("UninstallString") or ""),
                                   estimated_kb=int(v("EstimatedSize", 0) or 0), scope=scope,
                                   install_date=str(v("InstallDate") or ""),
-                                  system_component=bool(v("SystemComponent", 0)))
+                                  system_component=bool(v("SystemComponent", 0)),
+                                  reg_key=prefix + "\\" + sub)
                         prev = out.get(name.lower())
                         if prev is None or (not prev.uninstall and app.uninstall):
                             out[name.lower()] = app
@@ -171,7 +176,7 @@ def _from_sandbox(ctx: Context) -> list[App]:
         apps.append(App(name=a["name"], publisher=a.get("publisher", ""), version=a.get("version", ""),
                         install_location=loc, uninstall=a.get("uninstall", ""),
                         estimated_kb=a.get("size_kb", 0), scope=a.get("scope", "user"),
-                        system_component=bool(a.get("system", False))))
+                        system_component=bool(a.get("system", False)), reg_key=a.get("reg_key", "")))
     return apps
 
 
@@ -182,13 +187,28 @@ def installed(ctx: Context) -> list[App]:
 # --------------------------------------------------------------------------- #
 # Classifying and measuring
 # --------------------------------------------------------------------------- #
-def protection(app: App) -> str | None:
+DEV_TOOL_REASON = "programming tool — Linis protects everything related to programming"
+
+
+def is_dev_tool(app: App) -> bool:
+    return bool(_DEV_APP_RE.search(app.name) or classifier._DEV_TOOL_RE.search(app.name))
+
+
+def hard_block(app: App) -> str | None:
+    """Never removable, not even by force: Windows parts, drivers, shared runtimes."""
     name = app.name
-    if _DEV_APP_RE.search(name) or classifier._DEV_TOOL_RE.search(name):
-        return "programming tool — Linis protects everything related to programming"
     if app.system_component or _SYSTEM_APP_RE.search(name) or _SYSTEM_APP_RE.search(app.publisher or "") and \
             re.search(r"driver|runtime|chipset", name, re.I):
         return "part of Windows, a driver or a shared runtime — other apps need it"
+    return None
+
+
+def protection(app: App) -> str | None:
+    if is_dev_tool(app):
+        return DEV_TOOL_REASON
+    block = hard_block(app)
+    if block:
+        return block
     if not app.uninstall:
         return "it has no uninstaller registered"
     return None
@@ -379,13 +399,101 @@ class UninstallResult:
     leftovers: list[tuple[str, int]] = field(default_factory=list)
 
 
-def uninstall_command(app: App) -> list[str] | str:
-    """The app's registered uninstaller. MSI 'modify' (/I) is turned into 'remove' (/X)."""
+class UninstallerMissing(Exception):
+    """The registered uninstall command doesn't point at a program that exists."""
+
+
+def _split_args(text: str) -> list[str]:
+    """Windows command-line rules (CommandLineToArgvW), so quoting works like Explorer's."""
+    text = text.strip()
+    if not text:
+        return []
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        f = ctypes.windll.shell32.CommandLineToArgvW
+        f.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+        f.restype = ctypes.POINTER(wintypes.LPWSTR)
+        n = ctypes.c_int()
+        # a dummy program name first: argv[0] has different quoting rules
+        argv = f("x " + text, ctypes.byref(n))
+        try:
+            return [argv[i] for i in range(1, n.value)]
+        finally:
+            ctypes.windll.kernel32.LocalFree(argv)
+    return shlex.split(text, posix=False)
+
+
+def uninstall_command(app: App, *, exists=os.path.isfile) -> list[str]:
+    """The app's registered uninstaller as [program, *args].
+
+    MSI 'modify' (/I) becomes 'remove' (/X). Registry strings are often unquoted
+    (``C:\\Users\\Lyle Daniel\\...\\uninst.exe``); Windows would then try
+    ``C:\\Users\\Lyle`` first. We pick the LONGEST prefix ending in .exe that exists.
+    """
     cmd = app.uninstall.strip()
     m = re.match(r'(?i)^"?msiexec(\.exe)?"?\s+/[ix]\s*(\{[0-9a-f-]+\})', cmd)
     if m:
         return ["msiexec.exe", "/x", m.group(2)]
-    return cmd   # passed to CreateProcess as written in the registry
+    if cmd.startswith('"'):
+        end = cmd.find('"', 1)
+        exe = cmd[1:end] if end > 0 else cmd[1:]
+        rest = cmd[end + 1:] if end > 0 else ""
+        if not exists(exe):
+            raise UninstallerMissing(f"The uninstaller file is missing: {exe}")
+        return [exe, *_split_args(rest)]
+    best = None
+    for mm in re.finditer(r"(?i)\.exe(?=\s|$)", cmd):
+        cand = cmd[:mm.end()]
+        if exists(cand):
+            best = mm.end()
+    if best is None:
+        first = cmd.split()[0] if cmd.split() else cmd
+        if re.fullmatch(r"(?i)[a-z0-9_.-]+\.exe", first):        # bare name on PATH, e.g. rundll32.exe
+            return [first, *_split_args(cmd[len(first):])]
+        raise UninstallerMissing(f"The uninstaller file is missing: {cmd}")
+    return [cmd[:best], *_split_args(cmd[best:])]
+
+
+def _shell_run(argv: list[str], *, wait: bool = True, verb: str = "open") -> int:
+    """Start a program the way Explorer does (ShellExecuteEx): a program that needs admin
+    shows the normal Windows prompt. Returns its exit code (1223 if the prompt was declined)."""
+    import ctypes
+    from ctypes import wintypes
+
+    class SEI(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("fMask", ctypes.c_ulong), ("hwnd", wintypes.HWND),
+                    ("lpVerb", wintypes.LPCWSTR), ("lpFile", wintypes.LPCWSTR),
+                    ("lpParameters", wintypes.LPCWSTR), ("lpDirectory", wintypes.LPCWSTR),
+                    ("nShow", ctypes.c_int), ("hInstApp", wintypes.HINSTANCE), ("lpIDList", ctypes.c_void_p),
+                    ("lpClass", wintypes.LPCWSTR), ("hkeyClass", wintypes.HKEY), ("dwHotKey", wintypes.DWORD),
+                    ("hIcon", wintypes.HANDLE), ("hProcess", wintypes.HANDLE)]
+
+    sei = SEI()
+    sei.cbSize = ctypes.sizeof(SEI)
+    sei.fMask = 0x00000040 | 0x00000400            # NOCLOSEPROCESS | FLAG_NO_UI
+    sei.lpVerb = verb
+    sei.lpFile = argv[0]
+    sei.lpParameters = subprocess.list2cmdline(argv[1:]) if len(argv) > 1 else None
+    sei.lpDirectory = os.path.dirname(argv[0]) or None
+    sei.nShow = 1
+    if not ctypes.windll.shell32.ShellExecuteExW(ctypes.byref(sei)):
+        err = ctypes.GetLastError()
+        if err == 1223:
+            return 1223
+        raise OSError(err, ctypes.FormatError(err))
+    if not sei.hProcess:
+        return 0
+    try:
+        if not wait:
+            return 0
+        ctypes.windll.kernel32.WaitForSingleObject(sei.hProcess, 0xFFFFFFFF)
+        code = wintypes.DWORD()
+        ctypes.windll.kernel32.GetExitCodeProcess(sei.hProcess, ctypes.byref(code))
+        return code.value
+    finally:
+        ctypes.windll.kernel32.CloseHandle(sei.hProcess)
 
 
 def _still_installed(ctx: Context, name: str) -> bool:
@@ -408,32 +516,42 @@ def wait_until_gone(ctx: Context, name: str, *, timeout: float = 300.0, poll: fl
 
 
 def uninstall(ctx: Context, app: App, *, runner=None, wait: bool = True, timeout: float = 300.0,
-              poll: float = 2.0, sleep=time.sleep) -> UninstallResult:
+              poll: float = 2.0, sleep=time.sleep, allow_dev_tool: bool = False) -> UninstallResult:
     """Start the app's official uninstaller. Call ONLY after the human confirmed (the CLI asks y/N).
 
     ``runner`` is for tests; in sandbox mode no real program is ever started. After the
     uninstaller returns, the registry is polled for up to ``timeout`` seconds.
     """
-    if app.protected:
+    if app.protected and not (allow_dev_tool and app.protected == DEV_TOOL_REASON):
         return UninstallResult(False, message=f"Linis won't uninstall {app.name}: {app.protected}.")
     if not app.uninstall:
-        return UninstallResult(False, message=f"{app.name} has no uninstaller. Use Settings > Apps.")
-    cmd = uninstall_command(app)
-    audit.log(ctx, "uninstall_start", app=app.name, command=cmd if isinstance(cmd, str) else " ".join(cmd))
+        return UninstallResult(False, message=f"{app.name} has no uninstaller. Use Settings > Apps, "
+                                              "or Force remove.")
+    try:
+        # sandbox: fake apps have fake paths, and real uninstallers are never started anyway
+        cmd = uninstall_command(app, exists=(lambda p: True) if ctx.sandbox else os.path.isfile)
+    except UninstallerMissing as e:
+        audit.log(ctx, "uninstall_failed", app=app.name, error=str(e))
+        return UninstallResult(False, message=f"{e}. Nothing was changed. You can Force remove {app.name}.")
+    audit.log(ctx, "uninstall_start", app=app.name, command=subprocess.list2cmdline(cmd))
     if runner is None:
         if ctx.sandbox:
             return UninstallResult(False, message="Sandbox mode: real uninstallers are never started.")
 
         def runner(c):
-            p = subprocess.Popen(c, shell=False)
-            return p.wait() if wait else 0
+            return _shell_run(c, wait=wait)
     try:
         code = runner(cmd)
     except OSError as e:
         audit.log(ctx, "uninstall_failed", app=app.name, error=str(e))
-        return UninstallResult(False, message=f"Couldn't start the uninstaller ({e}). Use Settings > Apps instead.")
+        return UninstallResult(False, message=f"Couldn't start the uninstaller ({e}). Nothing was changed. "
+                                              f"You can Force remove {app.name}, or use Settings > Apps.")
     if code in CANCELLED_CODES:
         gone = not _still_installed(ctx, app.name)
+        if not gone:
+            audit.log(ctx, "uninstall_done", app=app.name, exit_code=code, gone=False)
+            return UninstallResult(True, False, f"The uninstaller was cancelled. {app.name} is still installed; "
+                                                "nothing was changed.")
     else:
         gone = wait_until_gone(ctx, app.name, timeout=timeout if wait else 0, poll=poll, sleep=sleep)
     leftovers = [(f, storage.measure(f)[0]) for f, _ in app.data if os.path.isdir(f)]

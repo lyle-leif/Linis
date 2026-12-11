@@ -417,6 +417,42 @@ class UndoResult:
     batch_id: int | None
     restored: list[tuple[str, str]] = field(default_factory=list)   # (original, restored_to)
     failed: list[tuple[str, str]] = field(default_factory=list)     # (original, why)
+    registry_restored: bool | None = None   # Force remove: Uninstall entry re-imported (None = none involved)
+
+
+# Undo of a Force remove batch re-imports the app's registry backup through this hook:
+# ``callable(ctx, file, hklm) -> bool``. None = force_remove.import_backup (reg.exe; for
+# HKLM the normal Windows admin prompt; in sandbox mode a fake that never touches the registry).
+reg_importer = None
+
+
+def _restore_registry(ctx: Context, batch_id: int, started_at: float | None, res: UndoResult) -> None:
+    from . import force_remove
+
+    side = force_remove.sidecar_path(ctx, batch_id)
+    try:
+        info = json.loads(side.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if info.get("imported") or not info.get("reg_backup"):
+        return
+    if info.get("started_at") is not None and abs(float(info["started_at"]) - float(started_at or 0)) > 1:
+        return   # a sidecar from an older database whose batch had the same id: not this batch
+    importer = reg_importer or force_remove.import_backup
+    try:
+        ok = bool(importer(ctx, info["reg_backup"], bool(info.get("hklm"))))
+    except OSError:
+        ok = False
+    res.registry_restored = ok
+    if ok:
+        info["imported"] = True
+        side.write_text(json.dumps(info), encoding="utf-8")
+        audit.log(ctx, "registry_restore", batch_id=batch_id, key=info.get("key"), file=info["reg_backup"])
+    else:
+        why = (f"couldn't restore its Windows Uninstall entry — import {info['reg_backup']} "
+               "(double-click it) to put it back")
+        res.failed.append((info.get("key") or "Windows Uninstall entry", why))
+        audit.log(ctx, "registry_restore_failed", batch_id=batch_id, key=info.get("key"), file=info["reg_backup"])
 
 
 PERMANENT = ("purged", "deleted_permanently")
@@ -490,6 +526,8 @@ def undo(ctx: Context, conn: sqlite3.Connection, batch_id: int | None = None) ->
         conn.execute("UPDATE batch_items SET status = 'restored', note = ? WHERE id = ?",
                      (None if str(dest) == it["path"] else f"restored as {dest}", it["id"]))
         audit.log(ctx, "restore", batch_id=batch_id, path=it["path"], restored_to=str(dest))
+    if res.restored or not items:
+        _restore_registry(ctx, batch_id, batch["started_at"], res)   # Force remove: the app's Uninstall entry comes back too
     status = "undone" if not res.failed else "partly_undone"
     conn.execute("UPDATE batches SET status = ? WHERE id = ?", (status, batch_id))
     conn.commit()
@@ -695,6 +733,55 @@ def recycle_paths(ctx: Context, conn: sqlite3.Connection, items: list[tuple[str,
     audit.log(ctx, "recycle_paths_done", batch_id=batch_id, label=label, moved=len(res.moved),
               moved_bytes=res.moved_bytes, permanent=len(res.permanent), permanent_bytes=res.permanent_bytes,
               skipped=len(res.skipped))
+    return res
+
+
+def record_external_batch(ctx: Context, conn: sqlite3.Connection, label: str, moved: list[tuple],
+                          permanent: list[tuple[str, int]], skipped: list[tuple[str, str]]) -> PathsResult:
+    """Record a batch that another process did (Force remove's admin helper), so
+    ``linis undo`` can restore it.
+
+    ``moved``: ``(path, size)`` or ``(path, size, deleted_at)``. Each one is proven to be
+    in THIS user's Recycle Bin before it is recorded as undoable; one that isn't is
+    recorded as failed (an admin account's own bin, for example) and reported as skipped.
+    """
+    stamps = [float(m[2]) for m in moved if len(m) > 2 and m[2]]
+    started = (min(stamps) - 1) if stamps else time.time()
+    batch_id = conn.execute("INSERT INTO batches(started_at, status, label) VALUES (?, 'running', ?)",
+                            (started, label)).lastrowid
+    res = PathsResult(batch_id)
+
+    def record(path: str, size: int, status: str, note: str | None = None, deleted_at: float | None = None,
+               purged_at: float | None = None) -> None:
+        conn.execute("INSERT INTO batch_items(batch_id, path, size, deleted_at, status, note, purged_at) "
+                     "VALUES (?,?,?,?,?,?,?)", (batch_id, path, size, deleted_at, status, note, purged_at))
+
+    for m in moved:
+        path, size = str(m[0]), int(m[1])
+        since = (float(m[2]) if len(m) > 2 and m[2] else started) - 5
+        entry = recyclebin.find_entry(path, since=since)
+        if entry is None:
+            why = "moved by the admin helper but not found in your Recycle Bin — Undo can't restore it"
+            res.skipped.append((path, why))
+            record(path, size, "failed", why)
+            audit.log(ctx, "recycle_external_missing", batch_id=batch_id, path=path, size=size)
+            continue
+        res.moved.append((path, size))
+        record(path, size, "recycled", deleted_at=entry.deleted_at)
+        audit.log(ctx, "recycle", batch_id=batch_id, path=path, size=size, label=label, external=True)
+    for path, size in permanent:
+        res.permanent.append((path, int(size)))
+        record(path, int(size), "deleted_permanently", "too big for the Recycle Bin", purged_at=time.time())
+        audit.log(ctx, "delete_permanently", batch_id=batch_id, path=path, size=size, external=True)
+    for path, why in skipped:
+        res.skipped.append((path, why))
+        record(path, 0, "skipped", why)
+    status = "done" if not res.skipped else ("partial" if res.moved or res.permanent else "failed")
+    conn.execute("UPDATE batches SET finished_at = ?, status = ?, file_count = ?, total_bytes = ? WHERE id = ?",
+                 (time.time(), status, len(res.moved) + len(res.permanent), res.total_bytes, batch_id))
+    conn.commit()
+    audit.log(ctx, "recycle_external_done", batch_id=batch_id, label=label, moved=len(res.moved),
+              permanent=len(res.permanent), skipped=len(res.skipped))
     return res
 
 

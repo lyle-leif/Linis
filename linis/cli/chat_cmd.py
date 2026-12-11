@@ -23,7 +23,8 @@ HELP = """[title]Slash commands[/] (work even without the AI):
 Anything else is sent to the assistant. Examples:
   [silver]what is taking space?[/]   [silver]which apps take the most space?[/]   [silver]why can't I delete hello-repo?[/]
 Ask it to do things (it asks you first):
-  [silver]delete CapCut[/]   [silver]clear Discord cache[/]   [silver]clear temp files[/]   [silver]scan[/]   [silver]undo[/]   [silver]empty CapCut leftovers[/]"""
+  [silver]delete CapCut[/]   [silver]clear Discord cache[/]   [silver]clear temp files[/]   [silver]scan[/]   [silver]undo[/]   [silver]empty CapCut leftovers[/]
+  [silver]force remove CapCut[/] (only when its own uninstaller failed)"""
 
 
 def _yes(question: str) -> bool:
@@ -122,6 +123,12 @@ def _do_action(agent, pa) -> None:
     try:
         if kind == "remove_app":
             app_removal.remove_app_flow(ctx, conn, pa.app)            # shows the choices; you pick 1/2/3/N
+            from linis.core import apps as _apps
+
+            if pa.app and _apps.still_installed(ctx, pa.app):
+                console.print(f"[muted]If its uninstaller didn't work, say \"force remove {escape(pa.app)}\".[/]")
+        elif kind == "force_remove":
+            app_removal.force_flow(ctx, conn, pa.app or "")         # shows the plan; asks y (and typed words)
         elif kind == "clear_cache":
             if _yes(f"Clear {pa.app}'s cache? (it goes to the Recycle Bin)"):
                 app_removal.remove_app_flow(ctx, conn, pa.app, mode="cache")
@@ -208,7 +215,8 @@ def _ask(agent, text: str) -> None:
         reply = agent.ask(text)
     _print_tables(getattr(reply, "tables", None))
     pa = getattr(reply, "pending_action", None)
-    if reply.text and not (pa is not None and pa.kind == "remove_app"):   # the removal screen shows the plan itself
+    if reply.text and not (pa is not None and pa.kind in ("remove_app", "force_remove")
+                           and not getattr(pa, "needs_typed_name", False)):   # the removal screen shows the plan itself
         console.print("[title]Linis[/]")
         console.print(Markdown(reply.text))
     _handle_reply(agent, reply)

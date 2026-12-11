@@ -24,10 +24,12 @@ from .config import Context
 
 @dataclass
 class Pending:
-    kind: str            # "remove_app" | "clear_cache" | "open" | "scan" | "quick" | "clean" | "undo" | "empty_leftovers"
-    app: str | None = None       # exact installed app name (remove_app, clear_cache, empty_leftovers)
+    kind: str            # "remove_app" | "clear_cache" | "force_remove" | "open" | "scan" | "quick" | "clean" | "undo"
+    #                      | "empty_leftovers"
+    app: str | None = None       # exact installed app name (remove_app, clear_cache, force_remove, empty_leftovers)
     target: str | None = None    # for "open": a URI (ms-settings:storagesense, ms-settings:appsfeatures) or folder path
     summary: str = ""            # one line repeated before acting, e.g. "Removing CapCut…"
+    needs_typed_name: bool = False   # a programming tool: the user must type the app's exact name first
 
 
 @dataclass
@@ -201,6 +203,14 @@ STORAGE_SENSE = Pending("open", target="ms-settings:storagesense",
 
 def _protected_feedback(a: apps.App, what: str = "uninstall") -> ActionResult:
     why = a.protected or "it has no uninstaller registered"
+    if "no uninstaller" in why and what != "cache":
+        text = (f"I can't uninstall {a.name} the normal way because it has no official uninstaller registered. "
+                f"What I can do instead: Force remove {a.name} (I show you exactly what goes to the Recycle Bin "
+                "and keep your own work; say 'yes' and I'll show you the plan).")
+        reason = (f"Linis normally removes apps only through their own official uninstaller, and {a.name} has none "
+                  "registered. Force remove moves its program folder, data and shortcuts to the Recycle Bin "
+                  "instead (after your confirmation), and saves a backup of its Windows entry so Undo can restore it.")
+        return ActionResult("protected_app", text, offer=_force_pending(a), reason=reason)
     if "no uninstaller" in why:
         reason = (f"Linis only removes apps through their own official uninstaller, and {a.name} has none "
                   "registered, so removing its files by hand could leave Windows with a broken entry.")
@@ -216,6 +226,45 @@ def _protected_feedback(a: apps.App, what: str = "uninstall") -> ActionResult:
     return ActionResult("protected_app", text, offer=APPS_SETTINGS, reason=reason)
 
 
+def _force_pending(a: apps.App) -> Pending:
+    return Pending("force_remove", app=a.name, summary=f"Force removing {a.name}…",
+                   needs_typed_name=apps.is_dev_tool(a))
+
+
+def _dev_tool_remove(a: apps.App) -> ActionResult:
+    """Programming tools: allowed, but only after the user types the app's exact name."""
+    text = (f"**{a.name}** is a programming tool. Your code projects may use it, and they can stop working "
+            f"if it's removed. If you're sure, I'll ask you to type its exact name (**{a.name}**) before "
+            "anything starts; then its own official uninstaller runs.")
+    reason = (f"Linis protects everything related to programming, so removing {a.name} needs you to type its "
+              "exact name first: projects that use it can stop working.")
+    return ActionResult("remove_dev_tool", text,
+                        pending=Pending("remove_app", app=a.name, summary=f"Removing {a.name}…",
+                                        needs_typed_name=True),
+                        reason=reason)
+
+
+def plan_force(ctx: Context, a: apps.App) -> ActionResult:
+    block = apps.hard_block(a)
+    if block:
+        text = (f"I can't remove {a.name}, not even by force, because it's {block}. What I can do instead: "
+                "open Settings > Apps so you can check it yourself (say 'yes' and I'll do it).")
+        return ActionResult("force_blocked", text, offer=APPS_SETTINGS,
+                            reason=f"{a.name} is {block}; removing it could break Windows or other apps.")
+    dev = apps.is_dev_tool(a)
+    lines = [f"Force remove **{a.name}** skips its own uninstaller. Linis will show you exactly what it moves "
+             "to the Recycle Bin (its program folder, its data and shortcuts, and Windows' uninstall entry with a "
+             "backup), keeps your own work, and asks before anything happens."]
+    if dev:
+        lines.append(f"Careful: {a.name} is a programming tool; your code projects may stop working. You'll type "
+                     f"its exact name (**{a.name}**) to continue.")
+    if a.can_uninstall:
+        lines.append(f"Tip: its official uninstaller is usually cleaner. Say \"delete {a.name}\" to try that first.")
+    reason = (f"Force remove is for apps whose own uninstaller can't start, fails, or leaves them installed. "
+              "Everything goes to the Recycle Bin first, so Undo can bring it back.")
+    return ActionResult("force_remove", "\n\n".join(lines), pending=_force_pending(a), reason=reason)
+
+
 def _rel(path: str, root: str) -> str:
     try:
         r = os.path.relpath(path, root)
@@ -225,6 +274,8 @@ def _rel(path: str, root: str) -> str:
 
 
 def plan_remove(ctx: Context, a: apps.App, rep: apps.AppsReport) -> ActionResult:
+    if apps.is_dev_tool(a) and not apps.hard_block(a):
+        return _dev_tool_remove(a)
     if not a.can_uninstall:
         return _protected_feedback(a)
     lines = [f"**{a.name}** uses {_size(a.total)}: {_size(a.install_size)} program, "
@@ -243,6 +294,7 @@ def plan_remove(ctx: Context, a: apps.App, rep: apps.AppsReport) -> ActionResult
     lines.append("I'll ask you to choose: remove the app and all its data, remove the app but keep your own "
                  "work (projects), or only clear its cache.")
     lines.append("Uninstalling can't be undone with linis undo; leftovers go to the Recycle Bin first.")
+    lines.append(f"If its uninstaller fails or {a.name} stays installed, say \"force remove {a.name}\".")
     reason = (f"Linis removes {a.name} with its own official uninstaller (like Settings > Apps) and only after "
               "you choose, because uninstalling can't be undone; its leftover folders go to the Recycle Bin "
               "so you can still get them back.")
@@ -344,6 +396,7 @@ SCAN_RE = re.compile(r"^(?:re-?scan|scan)(?: (?:again|now|everything|my (?:files
 UNDO_RE = re.compile(r"^(?:undo|restore|ibalik)(?: (?:it|that|them|everything|(?:the |my )?(?:last )?"
                      r"(?:clean|cleanup|clean-up|files|deleted files)))?(?: please| pls)?[.!]*$")
 QUICK_RE = re.compile(r"^(?:run )?quick(?: clean)?[.!]*$")
+FORCE_RE = re.compile(r"^force(?:[- ]?(?:remove|uninstall|delete)|fully remove)\s+(.+?)[.!?]*$")
 
 
 def _short_commands(rest: str) -> ActionResult | None:
@@ -446,6 +499,9 @@ def route(ctx: Context, conn: sqlite3.Connection, text: str, memory: intents.Mem
         short = _short_commands(rest.rstrip("?"))
         if short is not None:
             return short
+        fm = FORCE_RE.match(rest)
+        if fm:
+            return _force_request(ctx, clean_obj(fm.group(1), "uninstall"))
     if p.verb is not None and p.negated and p.verb not in IMPOSSIBLE_VERBS:
         try:
             found = match_apps(_report(ctx), clean_obj(p.obj, p.verb).words)
@@ -504,6 +560,27 @@ def route(ctx: Context, conn: sqlite3.Connection, text: str, memory: intents.Mem
         return ActionResult("app_not_found", text, offer=APPS_SETTINGS,
                             reason=f"No installed app's name matches \"{q}\" in Windows' list of installed apps.")
     return None   # a file, a folder, or something for the model
+
+
+def _force_request(ctx: Context, o: Obj) -> ActionResult:
+    try:
+        rep = _report(ctx)
+    except Exception:
+        rep = None
+    found = match_apps(rep, o.words) if rep is not None else []
+    q = " ".join(o.words) or o.text
+    if len(found) > 1:
+        names = ", ".join(a.name for a in found[:8])
+        return ActionResult("pick_app", f"Several installed apps match \"{q}\": {names}. Which one? Say e.g. "
+                                        f"\"force remove {found[0].name}\".",
+                            reason="I only act when exactly one app matches, so I never remove the wrong one.")
+    if not found:
+        text = (f"I can't force remove \"{q}\" because I can't find an installed app with that name. What I can "
+                "do instead: show your apps by size (\"which apps take space?\"), or open Settings > Apps so you "
+                "can look for it (say 'yes' and I'll do it).")
+        return ActionResult("app_not_found", text, offer=APPS_SETTINGS,
+                            reason=f"No installed app's name matches \"{q}\" in Windows' list of installed apps.")
+    return plan_force(ctx, found[0])
 
 
 # --------------------------------------------------------------------------- #

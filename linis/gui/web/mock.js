@@ -29,7 +29,18 @@
     { name: 'Steam', publisher: 'Valve', version: '2.10', total: 41.2 * GB, program: 0.6 * GB, data: 40.6 * GB, last_active: now() - 86400 * 100, protected: null, hint: 'Games are 40 GB', can_uninstall: true },
     { name: 'Spotify', publisher: 'Spotify AB', version: '1.2.26', total: 1.8 * GB, program: 0.3 * GB, data: 1.5 * GB, last_active: now() - 86400, protected: null, hint: 'Offline songs cache', can_uninstall: true },
     { name: 'NVIDIA Graphics Driver', publisher: 'NVIDIA', version: '546.33', total: 1.2 * GB, program: 1.2 * GB, data: 0, last_active: null, protected: 'driver — your screen needs it', hint: '', can_uninstall: false },
+    { name: 'Python 3.14.3 (64-bit)', publisher: 'Python Software Foundation', version: '3.14.3', total: 310 * MB, program: 290 * MB, data: 20 * MB, last_active: now() - 86400 * 2, protected: 'programming tool — Linis protects everything related to programming', hint: '', can_uninstall: false },
+    { name: 'Orphan Recorder', publisher: 'Nobody', version: '1.0', total: 640 * MB, program: 600 * MB, data: 40 * MB, last_active: now() - 86400 * 400, protected: 'it has no uninstaller registered', hint: '', can_uninstall: false },
   ];
+  // dev_tool / hard_block / can_force / has_uninstaller, as linis.gui.api adds them.
+  const HARD = { 'Microsoft Edge': 'part of Windows, a driver or a shared runtime — other apps need it',
+    'NVIDIA Graphics Driver': 'part of Windows, a driver or a shared runtime — other apps need it' };
+  apps.forEach(a => {
+    a.dev_tool = a.name.startsWith('Python');
+    a.hard_block = HARD[a.name] || null;
+    a.can_force = !a.hard_block;
+    a.has_uninstaller = a.name !== 'Orphan Recorder';
+  });
 
   const bin = [
     { id: 31, label: 'Clean: 4 files', started_at: now() - 86400 * 2, items: 4, bytes: 1.3 * GB },
@@ -44,6 +55,7 @@
     return {
       name: a.name, total: a.total, program: a.program, data: a.data, protected: a.protected, hint: a.hint,
       can_uninstall: a.can_uninstall, install_location: 'C:\\Program Files\\' + name, work,
+      dev_tool: a.dev_tool, hard_block: a.hard_block, can_force: a.can_force, has_uninstaller: a.has_uninstaller,
       targets: [
         { path: 'C:\\Program Files\\' + name, size: a.program, ok: true, reason: null },
         { path: base, size: a.data * 0.7, ok: true, reason: null },
@@ -56,6 +68,39 @@
 
   let installed = new Set(apps.map(a => a.name));
   let uninstallTries = 0;
+  let forceCancelOnce = true;
+
+  // Force remove plans: CapCut keeps your projects; Steam is in Program Files (admin prompt);
+  // Python is a programming tool (typed name); Edge / NVIDIA are never removed.
+  const forcePlan = (name) => {
+    const a = apps.find(x => x.name === name);
+    if (!a) return { error: `No single installed app matches '${name}'.` };
+    const flags = { dev_tool: a.dev_tool, hard_block: a.hard_block, can_force: a.can_force, has_uninstaller: a.has_uninstaller };
+    const base = { name, app: name, registry_key: 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\' + name,
+      running: [], needs_admin: false, blocked: a.hard_block, typed_name_required: a.dev_tool, too_big: [], work: [], free_now: freeBytes, ...flags };
+    if (a.hard_block) return { ...base, program_folder: null, items: [], total: 0 };
+    if (name === 'Spotify') return { ...base, program_folder: H + '\\AppData\\Roaming\\Spotify', items: [], total: 0, running: ['Spotify.exe', 'SpotifyWebHelper.exe'] };
+    if (name === 'CapCut') {
+      const items = [
+        { path: H + '\\AppData\\Local\\CapCut\\Apps', size: 1.1 * GB, kind: 'program', ok: true, reason: '' },
+        { path: H + '\\AppData\\Local\\CapCut\\User Data\\Cache', size: 2.6 * GB, kind: 'data', ok: true, reason: '' },
+        { path: H + '\\AppData\\Roaming\\CapCut', size: 210 * MB, kind: 'data', ok: true, reason: '' },
+        { path: H + '\\Desktop\\CapCut.lnk', size: 2048, kind: 'shortcut', ok: true, reason: '' },
+        { path: H + '\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\CapCut\\CapCut.lnk', size: 1900, kind: 'shortcut', ok: true, reason: '' },
+        { path: H + '\\AppData\\Local\\ByteDance', size: 90 * MB, kind: 'data', ok: false, reason: 'the publisher\'s folder (other apps may use it)' },
+      ];
+      return { ...base, program_folder: items[0].path, items, total: items.filter(i => i.ok).reduce((x, i) => x + i.size, 0),
+        work: [{ path: H + '\\AppData\\Local\\CapCut\\User Data\\Projects', size: 2.4 * GB }] };
+    }
+    const prog = 'C:\\Program Files\\' + name;
+    const items = [
+      { path: prog, size: a.program, kind: 'program', ok: true, reason: '' },
+      { path: H + '\\AppData\\Local\\' + name.split(' ')[0], size: a.data, kind: 'data', ok: true, reason: '' },
+      { path: 'C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\' + name + '.lnk', size: 1500, kind: 'shortcut', ok: true, reason: '' },
+    ];
+    const tooBig = name === 'Steam' ? [{ path: prog, size: a.program }] : [];
+    return { ...base, program_folder: prog, items, needs_admin: true, total: items.reduce((x, i) => x + i.size, 0), too_big: tooBig };
+  };
 
   const api = {
     async overview() {
@@ -119,14 +164,41 @@
       return { measured_at: now() - 3600, total: list.reduce((a, x) => a + x.total, 0), apps: list };
     },
     async app_plan(name) { await wait(250); return plan(name); },
-    async app_uninstall(name) {
+    async app_uninstall(name, typedName) {
       await wait(2500);
       const a = apps.find(x => x.name === name);
+      if (a && a.hard_block) return { error: `Linis won't uninstall ${name}: ${a.hard_block}.` };
+      if (a && a.dev_tool && String(typedName || '').trim() !== name) return { error: `Linis won't uninstall ${name} unless you type its exact name (${name}): it's a programming tool, and your code projects may stop working. Nothing was changed.` };
+      if (a && a.dev_tool) return { started: true, gone: false, message: `The uninstaller was cancelled. ${name} is still installed; nothing was changed.` };
       if (a && a.protected) return { error: `Linis won't uninstall ${name}: ${a.protected}.` };
+      if (name === 'CapCut') return { started: false, gone: false, message: 'Couldn\'t start the uninstaller ([WinError 2] The system cannot find the file specified). Nothing was changed. You can Force remove CapCut, or use Settings > Apps.' };
       uninstallTries++;
       if (name === 'Steam' && uninstallTries % 2 === 1) return { started: true, gone: false, message: 'The uninstaller closed, but Windows still lists Steam.' };
       installed.delete(name);
       return { started: true, gone: true, message: 'Windows no longer lists it.' };
+    },
+    async force_plan(name) { await wait(400); return forcePlan(name); },
+    async force_remove(name, typedName, confirm) {
+      await wait(1800);
+      const p = forcePlan(name);
+      if (p.error) return p;
+      if (p.blocked) return { error: `Linis won't remove ${name}, not even by force: ${p.blocked}.` };
+      if (p.typed_name_required && String(typedName || '').trim() !== name) return { error: `Type ${name} exactly to force remove it. Nothing was changed.` };
+      if (p.running.length) return { error: `${name} is running (${p.running.join(', ')}). Close it first. Nothing was changed.` };
+      if (p.needs_admin && forceCancelOnce) { forceCancelOnce = false; return { batch_id: null, moved: [], permanent: [], skipped: [], registry_removed: false, cancelled: true, message: 'You declined the admin prompt. Nothing was changed.', moved_bytes: 0, free_before: freeBytes, free_after: freeBytes }; }
+      const big = new Set(p.too_big.map(t => t.path));
+      const ok = p.items.filter(i => i.ok);
+      const moved = ok.filter(i => !big.has(i.path)).map(i => ({ path: i.path, size: i.size }));
+      const permanent = confirm === 'delete' ? p.too_big : [];
+      const skipped = confirm === 'delete' ? [] : p.too_big.map(x => ({ path: x.path, reason: 'too big for the Recycle Bin (not confirmed)' }));
+      const before = freeBytes;
+      freeBytes += permanent.reduce((x, i) => x + i.size, 0);
+      const id = nextBatch++;
+      const mb = moved.reduce((x, i) => x + i.size, 0);
+      if (moved.length) bin.push({ id, label: `${name} (force removed)`, started_at: now(), items: moved.length, bytes: mb });
+      installed.delete(name);
+      return { batch_id: moved.length ? id : null, moved, permanent, skipped, registry_removed: true, cancelled: false,
+        message: `${name} was force removed. Undo brings it back from the Recycle Bin.`, moved_bytes: mb, free_before: before, free_after: freeBytes };
     },
     async app_is_installed(name) { await wait(400); if (name === 'Steam') installed.delete(name); return { installed: installed.has(name) }; },
     async leftovers(name, mode) {
@@ -229,6 +301,12 @@
         return { ...base, text: 'Your **biggest apps**:\n- Steam — `41.2 GB` (games)\n- Adobe Premiere Pro — 14.6 GB\n- CapCut — 6.3 GB\n\nWant me to remove one? I\'ll always ask first.',
           tables: [{ title: 'Apps by size', columns: ['App', 'Total', 'Last active'], rows: [['Steam', '41.2 GB', '100 days ago'], ['Adobe Premiere Pro 2024', '14.6 GB', '40 days ago'], ['CapCut', '6.3 GB', '3 days ago']] }] };
       }
+      if (t.startsWith('force')) {
+        const nm = t.includes('python') ? 'Python 3.14.3 (64-bit)' : t.includes('edge') ? null : 'CapCut';
+        if (!nm) return { ...base, text: 'I can\'t remove Microsoft Edge, not even by force, because it\'s part of Windows. What I can do instead: open Settings > Apps.' };
+        return { ...base, text: `Force remove **${nm}** skips its own uninstaller. I'll show you exactly what goes to the Recycle Bin first.`, pending_action: { kind: 'force_remove', app: nm, target: null, summary: `Force removing ${nm}…`, needs_typed_name: nm.startsWith('Python') } };
+      }
+      if (t.includes('python')) return { ...base, text: '**Python 3.14.3 (64-bit)** is a programming tool. Your code projects may use it. I\'ll ask you to type its exact name first.', pending_action: { kind: 'remove_app', app: 'Python 3.14.3 (64-bit)', target: null, summary: 'Removing Python 3.14.3 (64-bit)…', needs_typed_name: true } };
       if (t.includes('remove') || t.includes('delete capcut')) return { ...base, text: 'OK — I\'ll open the removal steps for **CapCut**.', pending_action: { kind: 'remove_app', app: 'CapCut', target: null, summary: 'Removing CapCut…' } };
       if (t.includes('temp')) return { ...base, text: 'Temporary files are in `AppData\\Local\\Temp` (3.3 GB).', pending_action: { kind: 'open', app: null, target: 'ms-settings:storagesense', summary: 'Open Storage Sense in Settings' } };
       if (t.includes('clean')) return { ...base, text: 'I found **6.3 GB** Linis can prove is safe:\n- an old Windows ISO (6.2 GB)\n- a duplicate Zoom installer\n\nI can tick the proven ones for you.', pending_action: { kind: 'quick', app: null, target: null, summary: 'Tick 2 proven files (6.3 GB)' } };

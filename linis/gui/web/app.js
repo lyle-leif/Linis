@@ -304,6 +304,21 @@
     return { wrap, input, ok: () => input.value.trim().toLowerCase() === 'delete' };
   }
 
+  /** A text input that must equal the app's exact name (programming tools). Never auto-focused. */
+  function typedName(name, onChange) {
+    const label = `Type ${name} to continue`;
+    const input = h('input', { type: 'text', class: 'wide', autocomplete: 'off', spellcheck: 'false', placeholder: name, 'aria-label': label });
+    const ok = () => input.value.trim() === name;
+    input.addEventListener('input', () => onChange(ok()));
+    const wrap = h('label', { class: 'typed' }, h('span', {}, 'Type ', h('b', { text: name }), ' to continue'), input);
+    return { wrap, input, ok, value: () => input.value.trim() };
+  }
+
+  /** Can the "Remove app" path start for this plan/app? Programming tools only after the typed name. */
+  function canRemove(p) {
+    return !!(p.can_uninstall || (p.dev_tool && !p.hard_block && p.has_uninstaller));
+  }
+
   /** Permanently-delete dialog. Resolves "delete" (typed) or null. */
   function typedDeleteDialog({ title, message, items, okLabel = 'Delete permanently' }) {
     const m = openModal({ title });
@@ -397,8 +412,7 @@
 
   function setVersion(v) {
     if (!v) return;
-    state.version = v;
-    $('#version').textContent = 'v' + v;
+    state.version = v;   // kept in state only; the window shows no version label
   }
 
   // ================================================================== scan (shared)
@@ -793,7 +807,9 @@
     const workBytes = sum(p.work);
     const closeBtn = h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close details', html: ICON.close, onclick: () => drawer.close() });
     const body = h('div', { class: 'drawer-body' },
-      p.protected ? h('div', { class: 'note amber', style: { marginBottom: '14px' } }, h('strong', { text: 'Protected. ' }), String(p.protected).replace(/^./, c => c.toUpperCase())) : null,
+      p.hard_block ? h('div', { class: 'note red', style: { marginBottom: '14px' } }, h('strong', { text: 'Never removed. ' }), String(p.hard_block).replace(/^./, c => c.toUpperCase()) + '.')
+        : p.dev_tool ? h('div', { class: 'note amber', style: { marginBottom: '14px' } }, h('strong', { text: 'Programming tool. ' }), 'Your code projects may use it. Linis removes it only after you type its exact name.')
+          : p.protected ? h('div', { class: 'note amber', style: { marginBottom: '14px' } }, h('strong', { text: 'Protected. ' }), String(p.protected).replace(/^./, c => c.toUpperCase())) : null,
       h('dl', { class: 'kv' },
         h('dt', { text: 'Total' }), h('dd', {}, h('b', { text: size(p.total) })),
         h('dt', { text: 'Program' }), h('dd', { text: size(p.program) }),
@@ -818,13 +834,18 @@
         pathList(p.cache.filter(c => c.ok)),
         p.cache.some(c => !c.ok) ? pathList(p.cache.filter(c => !c.ok), { reasonKey: 'reason' }) : null] : null);
 
-    const removeWhy = p.can_uninstall ? null : (p.protected || p.hint || 'Linis can\'t uninstall this app.');
+    const removable = canRemove(p);
+    const forceOnly = !removable && !p.has_uninstaller && p.can_force && !p.dev_tool;
+    const cacheOk = p.cache_total > 0 && !p.dev_tool && !p.hard_block;
+    const removeWhy = removable ? null : (p.hard_block || p.protected || p.hint || 'Linis can\'t uninstall this app.');
     const foot = h('div', { class: 'drawer-foot' },
-      h('button', { class: 'btn danger', type: 'button', disabled: !p.can_uninstall, onclick: () => openRemovalWizard(p.name),
+      h('button', { class: 'btn danger', type: 'button', disabled: !removable, onclick: () => openRemovalWizard(p.name),
         'aria-describedby': removeWhy ? 'remove-why' : null }, 'Remove app…'),
-      h('button', { class: 'btn', type: 'button', disabled: !(p.cache_total > 0), onclick: () => openRemovalWizard(p.name, 'cache') }, 'Clear cache…'),
-      removeWhy ? h('div', { class: 'disabled-why', id: 'remove-why', text: 'Can\'t remove: ' + removeWhy }) : null,
-      !(p.cache_total > 0) ? h('div', { class: 'disabled-why', text: 'No cache to clear.' }) : null);
+      forceOnly ? h('button', { class: 'btn', type: 'button', onclick: () => openRemovalWizard(p.name, 'force') }, 'Force remove…') : null,
+      h('button', { class: 'btn', type: 'button', disabled: !cacheOk, onclick: () => openRemovalWizard(p.name, 'cache') }, 'Clear cache…'),
+      removeWhy ? h('div', { class: 'disabled-why', id: 'remove-why', text: 'Can\'t remove: ' + removeWhy + (forceOnly ? '. Force remove moves its files to the Recycle Bin instead.' : '') }) : null,
+      removable && p.dev_tool ? h('div', { class: 'disabled-why warn', text: 'Programming tool: you\'ll type its exact name before its uninstaller starts.' }) : null,
+      !cacheOk ? h('div', { class: 'disabled-why', text: p.cache_total > 0 ? 'Linis won\'t clear a protected app\'s cache.' : 'No cache to clear.' }) : null);
     clear(el, h('div', { class: 'drawer-head' }, h('h2', { id: 'drawer-title', text: p.name }), closeBtn), body, foot);
   }
 
@@ -834,8 +855,10 @@
    *   1 Choose → 2 Uninstall (not for cache) → 3 Leftovers preview → 4 Recycle Bin → 5 Done
    */
   async function openRemovalWizard(name, preMode) {
-    const m = openModal({ title: `Remove ${name}`, wide: true });
+    const m = openModal({ title: preMode === 'force' ? `Force remove ${name}` : `Remove ${name}`, wide: true });
     let changed = false;
+    let forced = false;          // the Force remove path (never the first choice)
+    let devTyped = '';           // programming tools: the exact name the user typed
     m.onClose = () => { if (changed) afterChange(); };
     m.set(spinnerLine('Loading…'));
     m.buttons([{ label: 'Cancel', onClick: () => m.close() }]);
@@ -844,15 +867,17 @@
     m.setBusy(false);
     if (!plan) { m.close(); return; }
     const app = plan.name || name;
-    m.setTitle(preMode === 'cache' ? `Clear ${app}'s cache` : `Remove ${app}`);
+    m.setTitle(preMode === 'cache' ? `Clear ${app}'s cache` : preMode === 'force' ? `Force remove ${app}` : `Remove ${app}`);
     const workBytes = sum(plan.work);
     const hasWork = (plan.work || []).length > 0;
-    let mode = preMode === 'cache' ? 'cache' : (plan.can_uninstall ? 'all' : (plan.cache_total > 0 ? 'cache' : null));
+    const removable = canRemove(plan);
+    const cacheOk = plan.cache_total > 0 && !plan.dev_tool && !plan.hard_block;
+    let mode = preMode === 'cache' ? 'cache' : (removable ? 'all' : (cacheOk ? 'cache' : null));
 
     const STEPS = () => [
-      { label: 'Choose' },
-      { label: 'Uninstall', skip: mode === 'cache' },
-      { label: 'Leftovers' },
+      { label: 'Choose', skip: preMode === 'force' },
+      { label: 'Uninstall', skip: mode === 'cache' || preMode === 'force' },
+      { label: forced ? 'Force remove' : 'Leftovers' },
       { label: 'Recycle Bin' },
       { label: 'Done' },
     ];
@@ -874,15 +899,16 @@
       };
       const workText = hasWork ? (plan.work.length === 1 ? size(workBytes) : `${plan.work.length} items, ${size(workBytes)}`) : '';
       opt('all', 'Remove the app and ALL its data', plan.total,
-        plan.can_uninstall ? 'Runs the app\'s own uninstaller, then moves what it leaves behind to the Recycle Bin.' : ('Not possible: ' + (plan.protected || plan.hint || 'Linis can\'t uninstall this app.')),
-        { disabled: !plan.can_uninstall, warn: hasWork && plan.can_uninstall ? `Including your work: ${workText}` : null });
+        removable ? 'Runs the app\'s own uninstaller, then moves what it leaves behind to the Recycle Bin.' : ('Not possible: ' + (plan.hard_block || plan.protected || plan.hint || 'Linis can\'t uninstall this app.')),
+        { disabled: !removable, warn: hasWork && removable ? `Including your work: ${workText}` : null });
       if (hasWork) {
         opt('keep_work', 'Remove the app but KEEP your work', Math.max(0, (plan.total || 0) - workBytes),
-          `Your own files (${size(workBytes)}) stay exactly where they are.`, { disabled: !plan.can_uninstall });
+          `Your own files (${size(workBytes)}) stay exactly where they are.`, { disabled: !removable });
       }
       opt('cache', 'Only clear its cache', plan.cache_total,
-        plan.cache_total > 0 ? 'The app stays installed. It rebuilds its cache as needed.' : 'There is no cache to clear.',
-        { disabled: !(plan.cache_total > 0) });
+        !cacheOk && plan.cache_total > 0 ? 'Not possible: Linis won\'t clear a protected app\'s cache.'
+          : plan.cache_total > 0 ? 'The app stays installed. It rebuilds its cache as needed.' : 'There is no cache to clear.',
+        { disabled: !cacheOk });
       if (mode && opts.every(l => l.classList.contains('disabled') || $('input', l).value !== mode)) mode = null;
 
       m.set(
@@ -891,6 +917,7 @@
           h('p', { text: 'What should Linis do?' }),
           h('div', { class: 'choice' }, opts)),
         (plan.running || []).length ? h('div', { class: 'note amber' }, h('strong', { text: 'Running now: ' }), plan.running.join(', '), '. Close it first.') : null,
+        plan.dev_tool && removable ? h('div', { class: 'note amber' }, h('strong', { text: 'Programming tool. ' }), 'Your code projects may use it. You\'ll type its exact name before its uninstaller starts.') : null,
         h('div', { class: 'note' }, 'Uninstalling can\'t be undone with Undo. Leftovers go to the Recycle Bin first.'));
       [, cont] = m.buttons([
         { label: 'Cancel', onClick: () => m.close() },
@@ -901,15 +928,19 @@
     // ---- step 2: uninstall
     function step2() {
       at(1);
+      let startBtn;
+      const tn = plan.dev_tool ? typedName(app, ok => { startBtn.disabled = !ok; }) : null;
       m.set(
         h('p', {}, 'Windows will open ', h('b', { text: app }), '\'s own uninstaller — click through it.'),
         h('p', { class: 'muted', text: 'Linis waits until Windows no longer lists the app (up to 5 minutes). Only then does it look at the leftovers.' }),
         hasWork && mode === 'keep_work' ? h('div', { class: 'note green', text: `Your work (${size(workBytes)}) will be kept.` }) : null,
+        tn ? h('div', { class: 'note red', style: { marginTop: '12px' } },
+          h('strong', { text: `${app} may be used by your code projects; they can stop working.` }), tn.wrap) : null,
         h('div', { class: 'note' }, 'Uninstalling can\'t be undone with Undo.'));
-      m.buttons([
+      [, , startBtn] = m.buttons([
         { label: 'Back', left: true, onClick: () => step1() },
         { label: 'Cancel', onClick: () => m.close() },
-        { label: 'Start uninstaller', kind: 'primary', onClick: startUninstall },
+        { label: 'Start uninstaller', kind: tn ? 'danger' : 'primary', disabled: !!tn, onClick: () => { if (tn && !tn.ok()) return; devTyped = tn ? tn.value() : ''; startUninstall(); } },
       ]);
     }
 
@@ -920,7 +951,7 @@
         h('div', { class: 'muted', text: `Click through ${app}'s uninstaller window. It may be behind this one.` })));
       m.buttons([]);
       m.setBusy(true);
-      const r = await call('app_uninstall', app);
+      const r = await call('app_uninstall', app, devTyped);
       m.setBusy(false);
       changed = true;
       if (!r) {
@@ -938,7 +969,7 @@
         return;
       }
       if (!r.started) {
-        stopped(r.message || 'The uninstaller didn\'t start.', 'Nothing was deleted.');
+        stopped(r.message || 'The uninstaller didn\'t start.', 'Nothing was deleted.', { force: true });
         return;
       }
       stillInstalled(r.message);
@@ -951,6 +982,7 @@
         h('p', { class: 'muted', text: 'If the uninstaller is still open, finish it first. If you cancelled it, that\'s fine — nothing else was deleted.' }));
       m.buttons([
         { label: 'Cancel', onClick: () => m.close() },
+        forceButton(),
         {
           label: 'I closed the uninstaller — check again', kind: 'primary', onClick: async () => {
             m.setBusy(true);
@@ -958,17 +990,118 @@
             const r = await call('app_is_installed', app);
             m.setBusy(false);
             if (!r) { stillInstalled(message); return; }
-            if (r.installed) stopped(`${app} is still installed, so Linis stopped here.`, 'Nothing else was deleted.');
+            if (r.installed) stopped(`${app} is still installed, so Linis stopped here.`, 'Nothing else was deleted.', { force: true });
             else step3();
           },
         },
+      ].filter(Boolean));
+    }
+
+    /** Secondary "Force remove…" button: only after the official uninstaller failed, and never for Windows parts. */
+    function forceButton() {
+      return plan.can_force ? { label: 'Force remove…', onClick: () => forceStep() } : null;
+    }
+
+    function stopped(title, line, { force = false } = {}) {
+      m.steps(null);
+      const f = force ? forceButton() : null;
+      m.set(h('div', { class: 'note amber' }, h('strong', { text: title + ' ' }), line),
+        f ? h('p', { class: 'muted', style: { marginTop: '12px' }, text: `Force remove moves ${app}'s program folder, data and shortcuts to the Recycle Bin without its uninstaller. You see everything first.` }) : null);
+      m.buttons([f, { label: 'Close', kind: 'primary', onClick: () => m.close() }].filter(Boolean));
+    }
+
+    // ---- force remove (only after the uninstaller failed / didn't start / app still listed)
+    async function forceStep() {
+      forced = true;
+      at(2);
+      m.set(spinnerLine('Working out what Force remove would move…'));
+      m.buttons([]);
+      m.setBusy(true);
+      const fp = await call('force_plan', app);
+      m.setBusy(false);
+      if (!fp) { stopped('Couldn\'t prepare Force remove.', 'Nothing was changed.'); return; }
+      if (fp.blocked || fp.hard_block) {
+        m.steps(null);
+        m.set(h('div', { class: 'note red' }, h('strong', { text: `Linis won't remove ${app}, not even by force. ` }), String(fp.blocked || fp.hard_block)));
+        m.buttons([{ label: 'Close', kind: 'primary', onClick: () => m.close() }]);
+        return;
+      }
+      if ((fp.running || []).length) {
+        m.set(h('div', { class: 'note amber' }, h('strong', { text: `${app} is running. ` }), 'Close these programs, then Check again:'),
+          h('ul', { class: 'plist' }, fp.running.map(e => h('li', {}, h('span', { class: 'path', text: e }), h('span')))),
+          h('p', { class: 'muted', style: { marginTop: '10px' }, text: 'Nothing was changed.' }));
+        m.buttons([
+          { label: 'Cancel', onClick: () => m.close() },
+          { label: 'Check again', kind: 'primary', onClick: () => forceStep() },
+        ]);
+        return;
+      }
+      const items = (fp.items || []).filter(i => i.ok), kept = (fp.items || []).filter(i => !i.ok);
+      if (!items.length && !fp.registry_key) {
+        m.set(h('div', { class: 'note green' }, h('strong', { text: 'Nothing left to remove. ' }), `Linis found nothing of ${app} it may move.`),
+          kept.length ? [h('div', { class: 'sub-h', text: 'Kept' }), pathList(kept, { showSize: false, reasonKey: 'reason' })] : null);
+        m.buttons([{ label: 'Done', kind: 'primary', onClick: () => m.close() }]);
+        return;
+      }
+      const tooBig = fp.too_big || [];
+      const tooBigSet = new Set(tooBig.map(t => t.path));
+      const group = (kind, title) => {
+        const list = items.filter(i => i.kind === kind && !tooBigSet.has(i.path));
+        return list.length ? [h('div', { class: 'sub-h', text: `${title} — ${size(sum(list))}` }), h('div', { class: 'scroll' }, pathList(list))] : null;
+      };
+      const needName = !!(fp.typed_name_required || fp.dev_tool);
+      let nameOk = !needName, delOk = false, goBtn;
+      const update = () => { goBtn.disabled = !nameOk; };
+      const tn = needName ? typedName(fp.name || app, ok => { nameOk = ok; update(); }) : null;
+      const td = tooBig.length ? typedDelete(v => { delOk = v; }, 'Type delete to include them (otherwise they are skipped)') : null;
+      const binBytes = sum(items.filter(i => !tooBigSet.has(i.path)));
+      m.set(
+        h('p', {}, 'Force remove skips ', h('b', { text: app }), '\'s own uninstaller. This is what Linis will move to the Recycle Bin. Nothing has been moved yet.'),
+        group('program', 'Program folder'),
+        group('data', 'Data folders'),
+        group('shortcut', 'Shortcuts'),
+        fp.registry_key ? [h('div', { class: 'sub-h', text: 'Registry' }),
+          h('p', { class: 'small', text: 'Windows\' uninstall entry (a backup is saved so Undo can restore it).' })] : null,
+        h('div', { class: 'total-line' }, h('span', { text: 'Total to the Recycle Bin' }), h('span', { text: size(binBytes) })),
+        (fp.work || []).length ? h('div', { class: 'note green', style: { marginTop: '12px' } },
+          h('strong', { text: `Your projects stay (${size(sum(fp.work))}): ` }), fp.work.map(w => w.path).join(', ')) : null,
+        kept.length ? [h('div', { class: 'sub-h', text: 'Kept (Linis won\'t touch these)' }), h('div', { class: 'scroll' }, pathList(kept, { showSize: false, reasonKey: 'reason' }))] : null,
+        fp.needs_admin ? h('div', { class: 'note amber', style: { marginTop: '12px' } }, h('strong', { text: 'Windows will ask for admin permission. ' }), `${app} is installed for all users (in Program Files).`) : null,
+        tooBig.length ? h('div', { class: 'note red', style: { marginTop: '12px' } },
+          h('strong', { text: `Too big for the Recycle Bin — this part would be deleted permanently (${size(sum(tooBig))})` }),
+          h('div', { class: 'scroll', style: { margin: '8px 0' } }, pathList(tooBig, { cls: 'red' })),
+          h('div', { text: 'This can\'t be undone. Leave the box empty to skip these.' }),
+          td.wrap) : null,
+        tn ? h('div', { class: 'note red', style: { marginTop: '12px' } },
+          h('strong', { text: `${app} may be used by your code projects; they can stop working.` }), tn.wrap) : null,
+        h('p', { class: 'muted small', style: { marginTop: '12px' }, text: 'Linis checks everything again just before moving.' }));
+      [, goBtn] = m.buttons([
+        { label: 'Cancel', onClick: () => m.close() },
+        { label: 'Force remove', kind: 'danger', disabled: !nameOk, onClick: () => { if (!nameOk) return; doForce(tn ? tn.value() : '', delOk ? 'delete' : ''); } },
       ]);
     }
 
-    function stopped(title, line) {
-      m.steps(null);
-      m.set(h('div', { class: 'note amber' }, h('strong', { text: title + ' ' }), line));
-      m.buttons([{ label: 'Close', kind: 'primary', onClick: () => m.close() }]);
+    async function doForce(typed, confirmWord) {
+      at(3);
+      m.set(h('div', { class: 'wait', role: 'status' }, h('span', { class: 'spinner big', 'aria-hidden': 'true' }),
+        h('b', { text: 'Force removing…' }),
+        h('div', { class: 'muted', text: 'If Windows asks for admin permission, answer it (the prompt may be behind this window).' })));
+      m.buttons([]);
+      m.setBusy(true);
+      const res = await call('force_remove', app, typed, confirmWord);
+      m.setBusy(false);
+      if (!res) {
+        m.set(h('div', { class: 'note amber' }, h('strong', { text: 'Nothing was moved. ' }), 'See the message in the corner.'));
+        m.buttons([{ label: 'Close', onClick: () => m.close() }, { label: 'Look again', kind: 'primary', onClick: () => forceStep() }]);
+        return;
+      }
+      if (res.cancelled) {
+        m.set(h('div', { class: 'note amber' }, h('strong', { text: 'You declined the admin prompt. ' }), 'Nothing was changed.'));
+        m.buttons([{ label: 'Close', onClick: () => m.close() }, { label: 'Try again', kind: 'primary', onClick: () => forceStep() }]);
+        return;
+      }
+      changed = true;
+      step4(res);
     }
 
     // ---- step 3: leftovers preview
@@ -1068,6 +1201,8 @@
         moved.length ? [h('div', { class: 'sub-h ok', text: `Moved to the Recycle Bin — ${plural(moved.length, 'item')}, ${size(movedBytes)}` }), h('div', { class: 'scroll' }, pathList(moved))] : null,
         perm.length ? [h('div', { class: 'sub-h bad', text: `Deleted permanently — ${plural(perm.length, 'item')}, ${size(sum(perm))}` }), h('div', { class: 'scroll' }, pathList(perm, { cls: 'red' }))] : null,
         skipped.length ? [h('div', { class: 'sub-h', text: `Skipped — ${plural(skipped.length, 'item')}` }), h('div', { class: 'scroll' }, pathList(skipped, { showSize: false, reasonKey: 'reason' }))] : null,
+        res.registry_removed ? h('div', { class: 'note green', style: { marginTop: '12px' }, text: 'Removed Windows\' uninstall entry. A backup is saved so Undo can restore it.' }) : null,
+        forced && res.message ? h('p', { class: 'muted', style: { marginTop: '10px' }, text: res.message }) : null,
       ];
       if (!moved.length || !res.batch_id) {
         m.set(parts, !moved.length && !perm.length ? h('div', { class: 'note', text: 'Nothing was moved.' }) : null);
@@ -1119,7 +1254,8 @@
       ].filter(Boolean));
     }
 
-    step1();
+    if (preMode === 'force') forceStep();
+    else step1();
   }
 
   function afterChange() {
@@ -1479,7 +1615,7 @@
   }
 
   const ACTION_LABEL = {
-    remove_app: 'Open removal wizard…', clear_cache: 'Clear cache…', open: 'Open…', scan: 'Scan…', quick: 'Tick proven files…',
+    remove_app: 'Open removal wizard…', clear_cache: 'Clear cache…', force_remove: 'Review force remove…', open: 'Open…', scan: 'Scan…', quick: 'Tick proven files…',
     clean: 'Review and clean…', undo: 'Undo…', empty_leftovers: 'Go to Recycle Bin',
   };
 
@@ -1497,6 +1633,9 @@
         break;
       case 'clear_cache':
         if (pa.app) openRemovalWizard(pa.app, 'cache');
+        break;
+      case 'force_remove':
+        if (pa.app) openRemovalWizard(pa.app, 'force');
         break;
       case 'open': {
         if (!pa.target) break;

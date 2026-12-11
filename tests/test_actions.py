@@ -32,6 +32,8 @@ def home(sandbox: Path) -> Path:
         {"name": "Tempo Music", "publisher": "Tempo", "uninstall": "tempo-uninstall.exe"},
         {"name": "Python 3.14.3 (64-bit)", "publisher": "Python Software Foundation",
          "install_location": "Programs/Python", "uninstall": "MsiExec.exe /I{11111111-2222-3333-4444-555555555555}"},
+        {"name": "Microsoft Visual C++ 2015-2022 Redistributable (x64)", "publisher": "Microsoft Corporation",
+         "uninstall": "vc-uninstall.exe"},
     ]
     (sandbox / ".sandbox_installed_apps.json").write_text(json.dumps(fake))
     _write(sandbox / "Programs" / "ZetaVideo" / "zeta.exe", 300_000)
@@ -110,8 +112,11 @@ def test_temp_opens_storage_sense_not_tempo(agent):
 
 
 def test_protected_app_feedback_offer_and_yes(agent):
-    r = agent.ask("delete python")
-    assert r.pending_action is None and "can't uninstall" in r.text and "say 'yes'" in r.text
+    r = agent.ask("delete python")              # programming tool: asks for the typed name, never runs on its own
+    assert r.pending_action.kind == "remove_app" and r.pending_action.needs_typed_name
+    agent.clear_pending()
+    r = agent.ask("delete visual c++")          # shared runtime: hard block, feedback + safe offer
+    assert r.pending_action is None and "can't" in r.text and "say 'yes'" in r.text
     r = agent.ask("yes")
     assert r.pending_action.kind == "open" and r.pending_action.target == "ms-settings:appsfeatures"
     assert r.text.startswith("OK")
