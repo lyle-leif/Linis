@@ -9,7 +9,7 @@ from typing import Any
 
 from .config import DEFAULT_SETTINGS, Context
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -101,9 +101,11 @@ CREATE TABLE IF NOT EXISTS batches (
     id           INTEGER PRIMARY KEY,
     started_at   REAL NOT NULL,
     finished_at  REAL,
-    status       TEXT NOT NULL,          -- running | done | undone | partial
+    status       TEXT NOT NULL,          -- running | done | undone | partial | partly_undone | failed
+                                         -- | purged | partly_purged
     file_count   INTEGER DEFAULT 0,
-    total_bytes  INTEGER DEFAULT 0
+    total_bytes  INTEGER DEFAULT 0,
+    label        TEXT                    -- e.g. "CapCut leftovers" (NULL for linis clean batches)
 );
 
 CREATE TABLE IF NOT EXISTS batch_items (
@@ -112,8 +114,10 @@ CREATE TABLE IF NOT EXISTS batch_items (
     path        TEXT NOT NULL,
     size        INTEGER NOT NULL,
     deleted_at  REAL,
-    status      TEXT NOT NULL,           -- recycled | skipped | restored | restore_failed
-    note        TEXT
+    status      TEXT NOT NULL,           -- recycled | skipped | failed | restored | restore_failed
+                                         -- | deleted_permanently | purged | gone
+    note        TEXT,
+    purged_at   REAL                     -- when Linis permanently deleted it (purged / deleted_permanently)
 );
 
 CREATE TABLE IF NOT EXISTS ai_cache (
@@ -134,12 +138,29 @@ def connect(path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
     conn.executescript(SCHEMA)
+    _migrate(conn)
     conn.execute(
-        "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
+        "INSERT INTO meta(key, value) VALUES ('schema_version', ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         (str(SCHEMA_VERSION),),
     )
     conn.commit()
     return conn
+
+
+# Columns added after a table was first created: (table, column, type).
+_ADDED_COLUMNS = [
+    ("batches", "label", "TEXT"),          # v2: labelled batches (app leftovers)
+    ("batch_items", "purged_at", "REAL"),  # v2: emptied from the bin by Linis
+]
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Bring an older database up to date (CREATE TABLE IF NOT EXISTS won't add columns)."""
+    for table, column, ctype in _ADDED_COLUMNS:
+        have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if column not in have:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ctype}")
 
 
 def open_db(ctx: Context) -> sqlite3.Connection:

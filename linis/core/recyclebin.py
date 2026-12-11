@@ -25,6 +25,7 @@ from __future__ import annotations
 import ctypes
 import os
 import shutil
+import stat
 import struct
 import subprocess
 import time
@@ -129,8 +130,10 @@ def _long(path: str | os.PathLike[str]) -> Path:
     return Path(os.path.realpath(os.path.abspath(path)))
 
 
-def find_entry(original: str | os.PathLike[str], since: float = 0.0, drive: str | None = None) -> RecycleEntry | None:
-    """Newest bin entry for ``original`` deleted at or after ``since`` (still present)."""
+def find_entry(original: str | os.PathLike[str], since: float = 0.0, drive: str | None = None,
+               until: float | None = None) -> RecycleEntry | None:
+    """Newest bin entry for ``original`` deleted at or after ``since`` (and, if given,
+    at or before ``until``) that is still present."""
     original = _long(original)
     drive = drive or original.drive
     key = os.path.normcase(str(original))
@@ -138,6 +141,7 @@ def find_entry(original: str | os.PathLike[str], since: float = 0.0, drive: str 
         e for e in list_entries(drive)
         if os.path.normcase(str(_long(e.original))) == key
         and e.deleted_at >= since - 2  # FILETIME vs time.time() rounding slack
+        and (until is None or e.deleted_at <= until + 2)
         and os.path.lexists(e.data_path)
     ]
     return max(matches, key=lambda e: e.deleted_at, default=None)
@@ -243,6 +247,117 @@ def capacity(drive: str = "C:") -> BinCapacity:
         total = shutil.disk_usage(f"{drive.rstrip(':')}:\\").total
         max_bytes, source = int(total * 0.05), "default-estimate"
     return BinCapacity(max_bytes, bin_used_bytes(drive), bool(nuke), source)
+
+
+def eviction_bytes(drive: str, size: int) -> int:
+    """How many bytes of *older* bin items Windows will push out (delete for good)
+    to make room for an item of ``size`` bytes.
+
+    0 if it fits in the free space — and also 0 if it can't go to the bin at all
+    (bin turned off, or bigger than the whole bin): that case is "too big", not eviction.
+    """
+    cap = capacity(drive)
+    if cap.nuke_on_delete or size > cap.max_bytes:
+        return 0
+    return max(0, size - cap.free_bytes)
+
+
+# --------------------------------------------------------------------------- #
+# Permanent deletion (only ever of things Linis itself put in / chose)
+# --------------------------------------------------------------------------- #
+FILE_ATTRIBUTE_READONLY = 0x1
+FILE_ATTRIBUTE_DIRECTORY = 0x10
+FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+
+def is_reparse_point(path: str | os.PathLike[str]) -> bool:
+    """Symlink, junction, mount point, cloud placeholder... anything that isn't a plain
+    file or folder. Never follows it."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return bool(getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT) or stat.S_ISLNK(st.st_mode)
+
+
+def _unlink(path: str) -> None:
+    try:
+        os.unlink(path)
+    except PermissionError:
+        st = os.lstat(path)
+        if getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_READONLY:
+            os.chmod(path, stat.S_IWRITE)  # read-only file: clear the flag, then delete
+            os.unlink(path)
+        else:
+            raise
+
+
+def remove_tree(path: str | os.PathLike[str]) -> None:
+    """Delete a file or folder *permanently*, never following links.
+
+    A link/junction found anywhere (including ``path`` itself) is removed as a link:
+    whatever it points to is never touched.
+    """
+    path = os.fspath(path)
+    st = os.lstat(path)
+    attrs = getattr(st, "st_file_attributes", 0)
+    is_dir = bool(attrs & FILE_ATTRIBUTE_DIRECTORY) or stat.S_ISDIR(st.st_mode)
+    if attrs & FILE_ATTRIBUTE_REPARSE_POINT or stat.S_ISLNK(st.st_mode):
+        (os.rmdir if is_dir else _unlink)(path)  # removes the link itself only
+        return
+    if not is_dir:
+        _unlink(path)
+        return
+    with os.scandir(path) as it:
+        children = [e.path for e in it]
+    for child in children:
+        remove_tree(child)
+    os.rmdir(path)
+
+
+def _owned_by_bin(entry: RecycleEntry) -> bool:
+    """Is this entry really a $I/$R pair inside the user's Recycle Bin folder?"""
+    info, data = Path(entry.info_path), Path(entry.data_path)
+    if not (info.name.startswith("$I") and data.name == "$R" + info.name[2:]):
+        return False
+    if os.path.normcase(str(info.parent)) != os.path.normcase(str(data.parent)):
+        return False
+    try:
+        home_bin = bin_dir(info.drive)
+    except (OSError, subprocess.SubprocessError, IndexError):
+        return False
+    return os.path.normcase(str(info.parent)) == os.path.normcase(str(home_bin))
+
+
+def purge(entries: list[RecycleEntry]) -> list[tuple[RecycleEntry, bool, str | None]]:
+    """Permanently delete exactly these bin entries ($R file/folder, then its $I).
+
+    Nothing else is ever touched — this is NOT "Empty Recycle Bin". Returns
+    ``(entry, ok, reason)`` per entry; ``reason`` explains a skip or error.
+    """
+    out: list[tuple[RecycleEntry, bool, str | None]] = []
+    for e in entries:
+        if not _owned_by_bin(e):
+            out.append((e, False, "not an item of your Recycle Bin — refused"))
+            continue
+        has_data, has_info = os.path.lexists(e.data_path), os.path.lexists(e.info_path)
+        if not has_data and not has_info:
+            out.append((e, False, "already gone from the Recycle Bin"))
+            continue
+        try:
+            if has_data:
+                remove_tree(e.data_path)
+            if os.path.lexists(e.info_path):
+                _unlink(str(e.info_path))
+        except OSError as err:
+            out.append((e, False, f"could not delete: {err.strerror or err}"))
+            continue
+        out.append((e, True, None))
+    try:
+        ctypes.windll.shell32.SHUpdateRecycleBinIcon()
+    except (AttributeError, OSError):
+        pass
+    return out
 
 
 # --------------------------------------------------------------------------- #

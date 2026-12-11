@@ -100,6 +100,9 @@ def undo(batch: Optional[int] = typer.Argument(None, help="Batch number (default
     if res.batch_id is None:
         console.print("Nothing to undo.")
         return
+    row = conn.execute("SELECT label FROM batches WHERE id = ?", (res.batch_id,)).fetchone()
+    if row is not None and row["label"]:
+        console.print(f"[muted]Restoring batch #{res.batch_id}: {escape(row['label'])}[/]")
     for orig, dest in res.restored:
         note = "" if orig == dest else f" [muted]→ {escape(_rel(dest, ctx))} (name was taken)[/]"
         console.print(f"[ok]↺ restored[/] [path]{escape(_rel(orig, ctx))}[/]{note}")
@@ -133,11 +136,18 @@ def history() -> None:
         when = datetime.fromtimestamp(b["started_at"]).strftime("%Y-%m-%d %H:%M")
         if b["status"] == "undone":
             undo_txt = "restored"
+        elif b["status"] in ("purged", "partly_purged") and not b["in_bin"]:
+            undo_txt = "not possible (emptied from the bin by Linis)"
         elif b["in_bin"]:
             undo_txt = f"linis undo {b['id']}" + ("" if b["in_bin"] == b["recycled"] else f" ({b['in_bin']}/{b['recycled']} still in bin)")
         else:
             undo_txt = "not possible (bin emptied)" if b["recycled"] else "—"
-        t.add_row(str(b["id"]), when, str(b["file_count"]), human_size(b["total_bytes"]), b["status"], undo_txt)
+        status = b["status"]
+        if b.get("deleted_permanently"):
+            status += f" [warn]({b['deleted_permanently']} deleted permanently)[/]"
+        if b.get("label"):
+            status += f" [muted]· {escape(b['label'])}[/]"
+        t.add_row(str(b["id"]), when, str(b["file_count"]), human_size(b["total_bytes"]), status, undo_txt)
     console.print(t)
 
 
