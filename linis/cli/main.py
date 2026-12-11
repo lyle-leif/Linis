@@ -27,6 +27,10 @@ class State:
 
 state = State()
 
+# Functions run after every scan (Project Guard, classifier...). Each takes
+# (ctx, conn, scan_result); its docstring is shown in the progress bar.
+after_scan_hooks: list = []
+
 
 def get_ctx() -> Context:
     assert state.ctx is not None
@@ -63,6 +67,11 @@ def info() -> None:
     for i, r in enumerate(roots):
         t.add_row("scan roots" if i == 0 else "", r)
     console.print(t)
+
+
+from . import scan_cmd  # noqa: E402
+
+app.command()(scan_cmd.scan)
 
 
 def run() -> None:
