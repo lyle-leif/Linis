@@ -16,6 +16,7 @@ import re
 import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from . import safety, storage, summarize
 from .config import Context, is_within
@@ -44,6 +45,9 @@ class Memory:
     last_intent: str | None = None
     last_target: str | None = None
     last_files: list[int] = field(default_factory=list)
+    offer: Any = None                 # actions.Pending offered last turn ("say 'yes' and I'll do it")
+    last_reason: str | None = None    # why the last code-side action/feedback answered the way it did
+    last_reason_turn: int = -1        # the agent turn that set last_reason
 
 
 def _size(n: int | None) -> str:
@@ -185,6 +189,36 @@ def _contents_rows(path: str, ctx: Context, conn, show_all: bool) -> tuple[list[
     return rows, len(items)
 
 
+def _owning_app(ctx: Context, p: Path):
+    """(app, 'data' | 'program folder', size) if ``p`` is (inside) an installed app's folder.
+    Uses the cached apps report only (never rebuilds it here)."""
+    from . import apps
+
+    try:
+        rep = apps.load(ctx)
+    except Exception:
+        return None
+    if rep is None:
+        return None
+    np_ = os.path.normcase(os.path.normpath(str(p)))
+
+    def inside(folder: str) -> bool:
+        nf = os.path.normcase(os.path.normpath(folder))
+        return np_ == nf or np_.startswith(nf.rstrip("\\/") + os.sep)
+
+    for a in rep.apps:
+        if a.protected and "Windows" in a.protected:
+            continue
+        for folder, size in a.data:
+            if inside(folder):
+                return a, "data", size if os.path.normcase(os.path.normpath(folder)) == np_ else storage.measure(str(p))[0]
+        loc = a.install_location
+        if loc and len(Path(loc).parts) > 2 and inside(loc):
+            same = os.path.normcase(os.path.normpath(loc)) == np_
+            return a, "program folder", a.install_size if same else storage.measure(str(p))[0]
+    return None
+
+
 def _verdict(ctx: Context, conn, path: str) -> list[str]:
     """Plain-words answer to 'is it safe to delete this?'."""
     p = Path(path)
@@ -204,6 +238,10 @@ def _verdict(ctx: Context, conn, path: str) -> list[str]:
             "Temporary files. It skips files that are still in use, so nothing breaks.",
             "Linis doesn't clean AppData itself, so it can never break an app's settings.",
         ]
+    elif p.is_dir() and not in_roots and (owner := _owning_app(ctx, p)) is not None:
+        app, kind, size = owner
+        lines.append(f"This is {app.name}'s {kind} ({_size(size)}). Say 'delete {app.name}' to remove the app "
+                     f"and its data, or 'clear {app.name} cache' to keep the app.")
     elif p.is_dir() and not in_roots:
         lines.append("Linis doesn't clean this folder (it's outside your personal folders), so apps keep working.")
         if hint:
@@ -263,7 +301,6 @@ def is_it_safe(ctx: Context, conn, path: str) -> IntentResult:
 
 
 APPS = re.compile(r"\b(apps?|programs?|software|applications?|games?)\b")
-UNINSTALL = re.compile(r"\b(uninstall\w*|remove (the )?app|get rid of (the )?app)\b")
 
 
 def _apps_report(ctx: Context):
@@ -285,35 +322,11 @@ def biggest_apps(ctx: Context, show_all: bool = False) -> IntentResult:
     top = next((a for a in shown if a.can_uninstall), None)
     text = (f"{len(rep.apps)} apps use {_size(sum(a.total for a in rep.apps))} (program + cache folders). "
             + (f"The biggest one you could remove is {top.name} ({_size(top.total)}). " if top else "")
-            + (f"Say \"uninstall {top.name}\" to see how, or run  linis apps show \"{top.name}\" ."
+            + (f"Say \"delete {top.name}\" to remove it, or run  linis apps show \"{top.name}\" ."
                if top else "See details with  linis apps show NAME ."))
     return IntentResult("biggest_apps", text,
                         [Table("Installed apps by size", ["Total", "App", "Program", "Cache/data", "Notes"], rows)],
                         show_all=show_all)
-
-
-def how_to_uninstall(ctx: Context, name: str) -> IntentResult:
-    from . import apps
-
-    rep = _apps_report(ctx)
-    found = apps.find(rep, name) if name else []
-    if not found:
-        return IntentResult("how_to_uninstall", f"I can't find an installed app called {name!r}. "
-                                                "Say \"which apps take space\" to see the list.")
-    if len(found) > 1:
-        return IntentResult("how_to_uninstall", "Several apps match: " + ", ".join(a.name for a in found[:8])
-                            + ". Which one?")
-    a = found[0]
-    lines = [f"{a.name} uses {_size(a.total)} ({_size(a.install_size)} program, {_size(a.data_size)} cache/data)."]
-    if a.hint:
-        lines.append(a.hint)
-    if a.protected:
-        lines.append(f"Linis won't uninstall it: {a.protected}.")
-    else:
-        lines.append(f"To remove it, run:  linis apps uninstall \"{a.name}\"  — Linis shows the details, asks "
-                     "for your y, then starts the app's own uninstaller (the same as Settings > Apps). "
-                     "I can't uninstall from the chat, and uninstalling can't be undone with linis undo.")
-    return IntentResult("how_to_uninstall", " ".join(lines))
 
 
 def what_can_i_clean(ctx: Context, conn, show_all: bool = False) -> IntentResult:
@@ -361,10 +374,7 @@ def route(ctx: Context, conn: sqlite3.Connection, text: str, mem: Memory) -> Int
             mem.topic = r.topic
         return r
 
-    if UNINSTALL.search(w):
-        m = re.search(r"(?:uninstall\w*|remove|get rid of)\s+(?:the\s+)?(?:app\s+)?(.+?)(?:\s+app)?[?.!]*$",
-                      text.strip(), re.I)
-        return done(how_to_uninstall(ctx, (m.group(1) if m else "").strip()))
+    # "uninstall / delete <app>" is handled before this router, by actions.route (the Agent calls it first).
     if APPS.search(w) and (space or show_all or re.search(r"\b(which|what|list|show)\b", w)) and not inside:
         return done(biggest_apps(ctx, show_all))
     # Ticking/deleting specific files is the model's job (it must call mark and argue).

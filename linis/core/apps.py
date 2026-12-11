@@ -51,7 +51,8 @@ _SYSTEM_APP_RE = re.compile(
 DATA_ROOTS = ("AppData/Local", "AppData/Roaming", "AppData/LocalLow")
 # App-specific advice (matched on the app's name).
 APP_HINTS = (
-    ("capcut", "Most of its size is cache and project media. Clear the cache in CapCut > Settings first."),
+    ("capcut", "Most of its size is usually YOUR video projects (User Data\\Projects), not cache. "
+               "Delete old projects inside CapCut, or remove the app but keep your projects."),
     ("mcafee", "Antivirus. If you remove it, Windows Security (built in, free) protects you automatically."),
     ("google play games", "Its game disk files are mostly empty space; uninstalling frees less than they look."),
     ("steam", "Game libraries are big. Uninstall single games inside Steam instead."),
@@ -391,10 +392,27 @@ def _still_installed(ctx: Context, name: str) -> bool:
     return any(a.name == name for a in installed(ctx))
 
 
-def uninstall(ctx: Context, app: App, *, runner=None, wait: bool = True) -> UninstallResult:
+CANCELLED_CODES = {1602, 1223}   # MSI "user cancelled", Windows "operation cancelled"
+
+
+def wait_until_gone(ctx: Context, name: str, *, timeout: float = 300.0, poll: float = 2.0,
+                    sleep=time.sleep, clock=time.monotonic) -> bool:
+    """Many uninstallers start a helper and exit at once: watch the registry until the app is gone."""
+    deadline = clock() + timeout
+    while True:
+        if not _still_installed(ctx, name):
+            return True
+        if clock() >= deadline:
+            return False
+        sleep(poll)
+
+
+def uninstall(ctx: Context, app: App, *, runner=None, wait: bool = True, timeout: float = 300.0,
+              poll: float = 2.0, sleep=time.sleep) -> UninstallResult:
     """Start the app's official uninstaller. Call ONLY after the human confirmed (the CLI asks y/N).
 
-    ``runner`` is for tests; in sandbox mode no real program is ever started.
+    ``runner`` is for tests; in sandbox mode no real program is ever started. After the
+    uninstaller returns, the registry is polled for up to ``timeout`` seconds.
     """
     if app.protected:
         return UninstallResult(False, message=f"Linis won't uninstall {app.name}: {app.protected}.")
@@ -414,14 +432,264 @@ def uninstall(ctx: Context, app: App, *, runner=None, wait: bool = True) -> Unin
     except OSError as e:
         audit.log(ctx, "uninstall_failed", app=app.name, error=str(e))
         return UninstallResult(False, message=f"Couldn't start the uninstaller ({e}). Use Settings > Apps instead.")
-    gone = not _still_installed(ctx, app.name)
+    if code in CANCELLED_CODES:
+        gone = not _still_installed(ctx, app.name)
+    else:
+        gone = wait_until_gone(ctx, app.name, timeout=timeout if wait else 0, poll=poll, sleep=sleep)
     leftovers = [(f, storage.measure(f)[0]) for f, _ in app.data if os.path.isdir(f)]
     leftovers = [(f, s) for f, s in leftovers if s > 0]
     audit.log(ctx, "uninstall_done", app=app.name, exit_code=code, gone=gone,
               leftovers=[f for f, _ in leftovers])
     msg = (f"{app.name} was uninstalled." if gone else
-           f"{app.name} is still installed (the uninstaller was cancelled or needs a restart).")
+           f"{app.name} is still installed (the uninstaller was cancelled, is still open, or needs a restart).")
     return UninstallResult(True, gone, msg, leftovers)
+
+
+def still_installed(ctx: Context, name: str) -> bool:
+    return _still_installed(ctx, name)
+
+
+# --------------------------------------------------------------------------- #
+# Leftovers: what may be removed after an uninstall (or as "clear cache")
+# --------------------------------------------------------------------------- #
+# Folders that hold the user's own work: never removed silently, always shown first.
+WORK_RE = re.compile(r"^(projects?|drafts?|documents?|my ?documents|saves?|save ?games?|saved ?games|backups?|"
+                     r"exports?|videos?|pictures?|photos?|music|recordings?|templates|user ?projects?|"
+                     r"workspaces?|library)$", re.I)
+# Folders that are only cache: safe to clear while the app is closed.
+CACHE_RE = re.compile(r"^(cache|caches|code ?cache|gpu ?cache|shader ?cache|dawncache|grshadercache|"
+                      r"graphitedawncache|.*_cache|cache_.*|.*cache|cache.*|temp|tmp|logs?|crashpad|"
+                      r"crash ?reports?|crashes|dumps?)$", re.I)
+_REPO_MARKERS = (".git", ".hg", ".svn")
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+_NEVER = {"packages", "microsoft", "temp", "programs", "google", "mozilla", "nvidia", "intel", "amd",
+          "windows", "common files", "package cache", "crashdumps", "d3dscache"}
+
+
+def is_link(path: str) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT) or os.path.islink(path)
+
+
+def _walk_dirs(root: str, max_depth: int = 5):
+    """(path, name, depth) of folders under root, never following links. Bounded."""
+    stack = [(root, 0)]
+    seen = 0
+    while stack:
+        d, depth = stack.pop()
+        try:
+            entries = list(os.scandir(d))
+        except OSError:
+            continue
+        for e in entries:
+            try:
+                if not e.is_dir(follow_symlinks=False) or is_link(e.path):
+                    continue
+            except OSError:
+                continue
+            seen += 1
+            if seen > 20000:
+                return
+            yield e.path, e.name, depth + 1
+            if depth + 1 < max_depth:
+                stack.append((e.path, depth + 1))
+
+
+def has_repo(folder: str, max_depth: int = 6) -> str | None:
+    """A code repository (.git/.hg/.svn) somewhere inside: then the folder is never removed (S12)."""
+    for m in _REPO_MARKERS:
+        if os.path.exists(os.path.join(folder, m)):
+            return folder
+    n = 0
+    for path, name, _ in _walk_dirs(folder, max_depth):
+        n += 1
+        if name.lower() in _REPO_MARKERS:
+            return os.path.dirname(path)
+        if n >= 19999:
+            return folder + " (too many folders to check — assumed)"
+    return None
+
+
+def user_work(folder: str, skip: str = "") -> list[tuple[str, int]]:
+    """Subfolders that look like the user's own work (Projects, Drafts, Saves...), with sizes.
+    ``skip``: the program folder (its built-in 'Templates' etc. are not the user's work)."""
+    found: list[str] = []
+    sk = os.path.normcase(skip.rstrip("\\/")) if skip else ""
+    for path, name, _ in _walk_dirs(folder, 4):
+        np_ = os.path.normcase(path)
+        if sk and (np_ == sk or np_.startswith(sk + os.sep)):
+            continue
+        rel_parts = os.path.relpath(path, folder).split(os.sep)[:-1]
+        if any(CACHE_RE.match(part) for part in rel_parts):
+            continue   # Cache\music is cache, not the user's music
+        if WORK_RE.match(name) and not any(path.startswith(f + os.sep) for f in found):
+            found.append(path)
+    out = [(f, storage.measure(f)[0]) for f in found]
+    return [(f, s) for f, s in out if s > 0]
+
+
+def split_around(folder: str, keep: list[str]) -> list[str]:
+    """Paths to remove so that everything in ``folder`` goes EXCEPT the ``keep`` folders."""
+    nk = [os.path.normcase(os.path.normpath(k)) for k in keep]
+    nf = os.path.normcase(os.path.normpath(folder))
+    if not any(k.startswith(nf + os.sep) for k in nk):
+        return [] if nf in nk else [folder]
+    out: list[str] = []
+    for e in _safe_scandir(folder):
+        ne = os.path.normcase(os.path.normpath(e.path))
+        if ne in nk:
+            continue
+        if any(k.startswith(ne + os.sep) for k in nk):
+            out += split_around(e.path, keep)
+        else:
+            out.append(e.path)
+    return out
+
+
+def cache_folders(folder: str) -> list[tuple[str, int]]:
+    """Cache-only subfolders (Cache, Code Cache, GPUCache, temp, logs...), never inside user work."""
+    found: list[str] = []
+    work = [f for f, _ in user_work(folder)]
+    if CACHE_RE.match(os.path.basename(folder.rstrip("\\/"))):
+        return [(folder, storage.measure(folder)[0])]
+    for path, name, _ in _walk_dirs(folder, 5):
+        if any(path.startswith(f + os.sep) or path == f for f in found + work):
+            continue
+        if CACHE_RE.match(name):
+            found.append(path)
+    out = [(f, storage.measure(f)[0]) for f in found]
+    return [(f, s) for f, s in out if s > 0]
+
+
+def _data_roots(ctx: Context) -> list[str]:
+    roots = [str(ctx.home / r) for r in DATA_ROOTS]
+    if not ctx.sandbox:
+        roots.append(os.environ.get("PROGRAMDATA", r"C:\ProgramData"))
+    return [os.path.normcase(os.path.normpath(r)) for r in roots]
+
+
+def _vendor_parent(folder: str, app: App) -> bool:
+    """AppData\\Local\\ByteDance (the publisher's folder) — not the app's own subfolder."""
+    name = _norm(os.path.basename(folder.rstrip("\\/")))
+    pub = [w for w in re.split(r"[^a-z0-9]+", (app.publisher or "").lower()) if w]
+    app_name = _norm("".join(app_words(app.name)[:2]))
+    if name in PUBLISHERS:
+        return True
+    full = _norm("".join(app_words(app.name)))
+    if pub and name in (_norm(pub[0]), _norm("".join(pub[:2]))) and name != full:
+        return True   # AppData\\Local\\Lenovo for "Lenovo Now": Vantage, Legion... live there too
+    # "Zeta\\Video Editor": the app's own folder is a child, so this is the publisher's parent.
+    words = app_words(app.name)
+    own = {_norm("".join(words)), _norm("".join(words[1:])), _norm("".join(words[:2]))} - {name, ""}
+    return any(_norm(c.name) in own for c in _safe_scandir(folder) if c.is_dir())
+
+
+@dataclass
+class Leftover:
+    path: str
+    size: int
+    ok: bool = True
+    reason: str = ""                # why it is kept
+    work: list[tuple[str, int]] = field(default_factory=list)   # the user's own work inside
+
+
+def removal_targets(ctx: Context, app: App, *, cache_only: bool = False,
+                    report: "AppsReport | None" = None) -> list[Leftover]:
+    """Folders Linis may remove for this app, each re-measured now and checked.
+
+    Only the app's OWN data folders (from the report), only inside AppData / ProgramData,
+    never a root, a vendor parent, a link, a folder with a code repository, or a folder
+    another installed app also uses.
+    """
+    roots = _data_roots(ctx)
+    others = [a for a in (report.apps if report else []) if a.name != app.name]
+    other_keys = {k for a in others for k in _keys(a)}
+
+    def check(f: str, *, as_cache: bool) -> Leftover:
+        nf = os.path.normcase(os.path.normpath(f))
+        lo = Leftover(f, storage.measure(f)[0])
+        parent_root = next((r for r in roots if nf.startswith(r + os.sep)), None)
+        if parent_root is None:
+            lo.ok, lo.reason = False, "outside AppData/ProgramData"
+        elif nf in roots or os.path.basename(nf) in _NEVER and os.path.dirname(nf) == parent_root:
+            lo.ok, lo.reason = False, "a shared Windows folder"
+        elif is_link(f):
+            lo.ok, lo.reason = False, "a link to somewhere else"
+        elif not as_cache and _vendor_parent(f, app):
+            lo.ok, lo.reason = False, "the publisher's folder (other apps may use it)"
+        elif (repo := has_repo(f)):
+            lo.ok, lo.reason = False, f"it contains a code project ({repo}) — Linis protects code"
+        elif not as_cache and (other := next((c.name for c in _safe_scandir(f)
+                                               if c.is_dir() and _norm(c.name) in other_keys), None)):
+            lo.ok, lo.reason = False, f"another installed app keeps data in it ({other})"
+        return lo
+
+    out: list[Leftover] = []
+    for f in [f for f, _ in app.data if os.path.isdir(f)]:
+        lo = check(f, as_cache=False)           # the app's own folder must pass every check first
+        if not cache_only:
+            if lo.ok:
+                lo.work = user_work(f, skip=app.install_location)
+            if lo.size > 0 or not lo.ok:
+                out.append(lo)
+            continue
+        if not lo.ok:
+            out.append(lo)                       # shown as kept, its caches are not touched
+            continue
+        for c, _ in cache_folders(f):
+            clo = check(c, as_cache=True)
+            if clo.size > 0 or not clo.ok:
+                out.append(clo)
+    out.sort(key=lambda x: -x.size)
+    return out
+
+
+def _safe_scandir(folder: str) -> list:
+    try:
+        return [e for e in os.scandir(folder) if not is_link(e.path)]
+    except OSError:
+        return []
+
+
+# --------------------------------------------------------------------------- #
+# Running programs (no new dependency: Win32 API through ctypes)
+# --------------------------------------------------------------------------- #
+def _process_paths() -> list[tuple[int, str]]:
+    import ctypes
+    from ctypes import wintypes
+
+    psapi, k32 = ctypes.WinDLL("psapi"), ctypes.WinDLL("kernel32")
+    arr = (wintypes.DWORD * 4096)()
+    needed = wintypes.DWORD()
+    if not psapi.EnumProcesses(arr, ctypes.sizeof(arr), ctypes.byref(needed)):
+        return []
+    out = []
+    for pid in arr[: needed.value // ctypes.sizeof(wintypes.DWORD)]:
+        h = k32.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            continue
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = wintypes.DWORD(len(buf))
+            if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                out.append((int(pid), buf.value))
+        finally:
+            k32.CloseHandle(h)
+    return out
+
+
+def running_in(folders: list[str], processes=None) -> list[tuple[int, str]]:
+    """Programs running from inside these folders (they'd lock files and break mid-delete)."""
+    procs = processes if processes is not None else _process_paths()
+    keys = [os.path.normcase(os.path.normpath(f)) + os.sep for f in folders if f]
+    return [(pid, exe) for pid, exe in procs if any(os.path.normcase(exe).startswith(k) for k in keys)]
+
+
+def app_folders(app: App) -> list[str]:
+    return [f for f in [app.install_location, *[f for f, _ in app.data]] if f]
 
 
 def _split(cmd: str) -> list[str]:  # kept for callers that want argv (not used by CreateProcess path)

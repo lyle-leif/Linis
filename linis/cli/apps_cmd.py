@@ -115,35 +115,13 @@ def show(name: str = typer.Argument(..., help="App name (part of it is enough)."
 
 
 @apps_app.command("uninstall")
-def uninstall(name: str = typer.Argument(..., help="App name (part of it is enough).")) -> None:
-    """Start the app's OWN uninstaller, after you confirm. Uninstalling can't be undone from the Recycle Bin."""
+def uninstall(name: str = typer.Argument(..., help="App name (part of it is enough)."),
+              cache_only: bool = typer.Option(False, "--cache-only", help="Only clear its cache; the app stays.")) -> None:
+    """Remove an app: its OWN uninstaller, then its leftovers to the Recycle Bin. Every step asks you first."""
+    from linis.core import db
+
+    from .app_removal import remove_app_flow
     from .main import get_ctx
 
     ctx = get_ctx()
-    rep = _report(False)
-    a = _pick(rep, name)
-    show(a.name, refresh=False)
-    if not a.can_uninstall:
-        raise typer.Exit(1)
-    console.print()
-    console.print(f"[danger]Uninstalling can't be undone with linis undo.[/] Windows will run "
-                  f"{escape(a.name)}'s own uninstaller; you click through it. Its settings and cache may be removed.")
-    try:
-        answer = console.input(f"[danger]Start the uninstaller for {escape(a.name)}?[/] [y/N] ").strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        answer = ""
-    if answer not in ("y", "yes"):
-        console.print("[muted]Cancelled. Nothing changed.[/]")
-        raise typer.Exit(0)
-    with console.status("[silver]Waiting for the uninstaller to finish (follow its window)…"):
-        res = apps.uninstall(ctx, a)
-    style = "ok" if res.gone else "warn"
-    console.print(f"[{style}]{escape(res.message)}[/]")
-    if res.gone and res.leftovers:
-        console.print("[muted]Left behind (Linis doesn't delete AppData; most uninstallers keep settings):[/]")
-        for f, size in res.leftovers:
-            console.print(f"  {human_size(size):>10}  ", Text(f, style="path"))
-        console.print("[muted]If you're sure you won't reinstall it, you can delete these folders in File Explorer "
-                      "(they go to the Recycle Bin).[/]")
-    if res.started:
-        apps.save(ctx, apps.build_report(ctx))
+    remove_app_flow(ctx, db.open_db(ctx), name, mode="cache" if cache_only else None)

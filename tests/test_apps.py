@@ -150,20 +150,21 @@ def test_cli_list_show_and_uninstall_cancel(home, monkeypatch):
     r = run(home, "apps", "uninstall", "zeta", input="n\n")
     assert "Cancelled" in r.output and called == []
     r = run(home, "apps", "uninstall", "python")
-    assert r.exit_code == 1 and "won't uninstall" in r.output and called == []
+    assert "won't uninstall" in r.output and called == []
 
 
-def test_cli_uninstall_yes_starts_it(home, monkeypatch):
+def test_cli_uninstall_choice_starts_it(home, monkeypatch):
     run(home, "apps", "--refresh")
     seen = []
 
     def fake(ctx, app, **k):
         seen.append(app.name)
-        return apps.UninstallResult(True, True, f"{app.name} was uninstalled.", [("C:\\left\\over", 1234)])
+        return apps.UninstallResult(True, False, "cancelled")
 
     monkeypatch.setattr(apps, "uninstall", fake)
-    r = run(home, "apps", "uninstall", "zeta", input="y\n")
-    assert seen == ["Zeta Video Editor"] and "was uninstalled" in r.output and "Left behind" in r.output
+    monkeypatch.setattr(apps, "still_installed", lambda ctx, name: True)
+    r = run(home, "apps", "uninstall", "zeta", input="1\n\n")
+    assert seen == ["Zeta Video Editor"] and "still installed" in r.output and "Nothing else was deleted" in r.output
 
 
 def test_chat_app_questions_are_answered_by_code(ctx, conn, home):
@@ -175,9 +176,14 @@ def test_chat_app_questions_are_answered_by_code(ctx, conn, home):
     assert "<" not in r.text
     r = intents.route(ctx, conn, "show all", mem)
     assert r.name == "biggest_apps" and r.show_all
-    r = intents.route(ctx, conn, "uninstall zeta video editor", mem)
-    assert "linis apps uninstall \"Zeta Video Editor\"" in r.text and "can't uninstall from the chat" in r.text
-    r = intents.route(ctx, conn, "uninstall python", mem)
-    assert "won't uninstall" in r.text
-    r = intents.route(ctx, conn, "uninstall photoshop", mem)
+    # Uninstall requests are decided by code in actions.route (via the Agent), never by the model.
+    from linis.core.agent import Agent
+    from tests.test_actions import NoModel
+
+    a = Agent(ctx, conn, llm=NoModel())
+    r = a.ask("uninstall zeta video editor")
+    assert r.pending_action.kind == "remove_app" and r.pending_action.app == "Zeta Video Editor"
+    r = a.ask("uninstall python")
+    assert "can't uninstall" in r.text and r.pending_action is None
+    r = a.ask("uninstall photoshop")
     assert "can't find" in r.text

@@ -1,0 +1,555 @@
+"""Chat commands that ask Linis to DO something ("delete CapCut", "clear temp files", "undo").
+
+The rule: whatever the user asks either gets done, or gets clear feedback:
+"I can't X because Y. What I can do instead: Z (say 'yes' and I'll do it)."
+
+Nothing here acts. ``route`` only decides and writes the plan: it returns a
+``Pending`` that the TERMINAL asks y/N (or the option choice) for and then
+carries out. Offers ("say yes and I'll open Settings > Apps") are kept in the
+conversation memory and become a ``Pending`` only when the user says yes.
+
+Everything here is read-only (the apps report may be built and cached).
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sqlite3
+from dataclasses import dataclass, field
+
+from . import apps, intents, storage, summarize
+from .config import Context
+
+
+@dataclass
+class Pending:
+    kind: str            # "remove_app" | "clear_cache" | "open" | "scan" | "quick" | "clean" | "undo" | "empty_leftovers"
+    app: str | None = None       # exact installed app name (remove_app, clear_cache, empty_leftovers)
+    target: str | None = None    # for "open": a URI (ms-settings:storagesense, ms-settings:appsfeatures) or folder path
+    summary: str = ""            # one line repeated before acting, e.g. "Removing CapCut…"
+
+
+@dataclass
+class Parsed:
+    verb: str | None       # canonical verb ("delete", "remove", "uninstall", "clear", "move"...) or None
+    obj: str               # raw text after the verb
+    negated: bool          # "don't delete", "huwag burahin" (within 3 words before the verb)
+    imperative: bool       # the message starts with the verb (after greetings / polite words)
+    polite: bool           # "please", "can you", "paki"...
+
+
+@dataclass
+class ActionResult:
+    name: str
+    text: str
+    pending: Pending | None = None     # set now: the terminal asks the user and acts
+    offer: Pending | None = None       # set only if the user answers "yes" next
+    reason: str = ""                   # why (answers a follow-up "why?")
+
+
+# --------------------------------------------------------------------------- #
+# Parsing
+# --------------------------------------------------------------------------- #
+_VERBS = (r"get rid of|free up|uninstall|i-?delete|delete|remove|clean|clear|free|empty|erase|trash|wipe|"
+          r"burahin|bura|tanggalin|alisin|move|copy|compress|zip|rename|encrypt|format|defrag|upload|"
+          r"back ?up|sort|organi[sz]e")
+VERB_RE = re.compile(r"(?<![\w-])(" + _VERBS + r")(?![\w])")
+_CANON = {"i-delete": "delete", "idelete": "delete", "burahin": "delete", "bura": "delete", "tanggalin": "remove",
+          "alisin": "remove", "free up": "free", "back up": "backup", "backup": "backup", "organise": "organize"}
+IMPOSSIBLE_VERBS = {"move", "copy", "compress", "zip", "rename", "encrypt", "format", "defrag", "upload", "backup",
+                    "sort", "organize"}
+REMOVE_VERBS = {"delete", "remove", "uninstall", "get rid of", "erase", "trash", "wipe"}
+CACHE_VERBS = {"clean", "clear", "free", "empty"}
+
+_GREETING = re.compile(r"^(?:(?:hey|hi|hello|yo|ok|okay|oh|so|um|uh|hmm)\b[\s,!.:]*)?(?:linis\b[\s,!.:]*)?")
+_POLITE = re.compile(r"^(?:please|pls|plz|kindly|can you|could you|would you|will you|i want to|i wanna|"
+                     r"i need to|i'd like to|i would like to|help me|let's|lets|paki-?|paki\s+)\s*")
+_FILLER = re.compile(r"^(?:just|also|then|now|go|and)\s+")
+_NEGATIONS = {"don't", "dont", "not", "never", "huwag", "wag", "'di", "di", "dun't", "doesn't", "shouldn't"}
+
+
+def _norm_text(text: str) -> str:
+    return re.sub(r"\s+", " ", text.lower().replace("’", "'").replace("‘", "'")).strip()
+
+
+def parse(text: str) -> Parsed:
+    low = _norm_text(text)
+    rest = _GREETING.sub("", low, count=1)
+    polite = False
+    for _ in range(4):
+        m = _POLITE.match(rest) or _FILLER.match(rest)
+        if not m or not m.group(0):
+            break
+        polite = polite or bool(_POLITE.match(rest))
+        rest = rest[m.end():]
+    m = VERB_RE.match(rest) or VERB_RE.search(low)     # "pakidelete": the verb is only visible in ``rest``
+    if m is None:
+        return Parsed(None, "", False, False, polite)
+    verb = _CANON.get(m.group(1), m.group(1))
+    imperative = bool(VERB_RE.match(rest))
+    if imperative:
+        before_text = low[:len(low) - len(rest)]
+        obj = rest[m.end():]
+    else:
+        before_text = low[:m.start()]
+        obj = low[m.end():]
+    before = [w.strip(",.!?") for w in before_text.split()][-3:]
+    negated = any(w in _NEGATIONS or w.startswith("'di") for w in before)
+    return Parsed(verb, obj.strip(), negated, imperative and not negated, polite)
+
+
+# --------------------------------------------------------------------------- #
+# The object of the sentence
+# --------------------------------------------------------------------------- #
+STOPWORDS = {"the", "my", "to", "up", "free", "space", "files", "file", "app", "apps", "program", "cache", "data",
+             "mo", "ang", "yung", "ko", "na", "all", "of", "it", "its", "everything", "including", "and",
+             "leftovers", "leftover", "from", "this", "laptop", "pc", "computer", "please", "now", "completely",
+             "fully", "pls", "plz", "a", "an", "nalang", "lang", "po", "naman"}
+# Words that are the user's own stuff, never an app name on their own ("delete my photos").
+PERSONAL = {"photo", "photos", "pictures", "picture", "music", "songs", "videos", "video", "documents", "document",
+            "downloads", "download", "desktop", "screenshots", "movies", "recordings", "games", "stuff", "things",
+            "junk", "thesis", "folder", "folders"}
+_PURPOSE = re.compile(r"\b(?:to free|to make|to get|to save|to clear|to gain|to have|so that|so i|so we|"
+                      r"for (?:more )?(?:space|room|storage)|para|because|since|kasi|coz|cause)\b.*$")
+_EXCEPT = re.compile(r"(?:,|\bbut\b|\band\b)?\s*\b(?:not|except|hindi|but keep|keep)\b.*$")
+_BIN = re.compile(r"\b(?:from|in|inside)\s+(?:the\s+|my\s+)?recycle ?bin\b")
+_EXT = re.compile(r"(?<![a-z0-9])[\w-]*\.[a-z0-9]{2,5}(?![a-z0-9])")
+TEMP_RE = re.compile(r"(?<![a-z])(?:%temp%|temp|temporary|tmp)(?![a-z])")
+JUNK_RE = re.compile(r"\b(junk|suggest\w*|recommend\w*|what you (?:suggest|recommend|found)|safe ones?|high ones?|"
+                     r"proven)\b")
+TICKED_RE = re.compile(r"\b(ticked|marked|checked|selected)\b")
+SYSTEM_RE = re.compile(r"\b(windows|system32|system ?files?|program ?files|programdata|program data|registry|"
+                       r"(?:whole|entire) (?:drive|disk|pc|laptop|computer|c)|(?:c|d) drive|boot)\b|"
+                       r"(?<![a-z])[a-z]:\\?(?![\w\\])")
+EVERYTHING_RE = re.compile(r"\b(everything|all (?:my )?files|all of (?:it|them)|whole thing)\b")
+
+
+@dataclass
+class Obj:
+    words: list[str]
+    text: str                 # cleaned (purpose / "not X" clauses removed), before stopwords
+    cache_only: bool = False
+    leftovers: bool = False
+    temp: bool = False
+    junk: bool = False
+    ticked: bool = False
+    has_ext: bool = False
+    everything: bool = False
+    system: bool = False
+    raw_words: list[str] = field(default_factory=list)
+
+
+def clean_obj(obj: str, verb: str | None) -> Obj:
+    t = _norm_text(obj)
+    t = re.sub(r"'s\b", "", t)
+    t = _PURPOSE.sub("", t)
+    t = _EXCEPT.sub("", t)
+    t = _BIN.sub(" ", t)
+    t = t.strip(" ,.!?;:")
+    raw_words = re.findall(r"[a-z0-9%][a-z0-9.+&%_-]*", t)
+    raw_words = [w.rstrip(".") for w in raw_words if w.rstrip(".")]
+    o = Obj([w for w in raw_words if w not in STOPWORDS], t, raw_words=raw_words)
+    o.leftovers = bool(re.search(r"\bleftovers?\b", t))
+    o.cache_only = ("cache" in raw_words and verb != "uninstall" and not o.leftovers
+                    and not re.search(r"\b(?:and|with|including|plus)\s+(?:all\s+)?(?:its\s+|the\s+|of\s+)?"
+                                      r"(?:cache|data)\b", t)
+                    and not EVERYTHING_RE.search(t))
+    o.temp = bool(TEMP_RE.search(t))
+    o.junk = bool(JUNK_RE.search(t))
+    o.ticked = bool(TICKED_RE.search(t))
+    o.has_ext = bool(_EXT.search(t))
+    o.everything = bool(EVERYTHING_RE.search(t))
+    o.system = bool(SYSTEM_RE.search(t))
+    return o
+
+
+# --------------------------------------------------------------------------- #
+# Apps
+# --------------------------------------------------------------------------- #
+def _n(s: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", s.lower())
+
+
+def match_apps(report: apps.AppsReport, words: list[str]) -> list[apps.App]:
+    """Installed apps the words name, confidently (whole words, or the name's start: 'capcut', 'zetavideo')."""
+    q = " ".join(words).strip()
+    if not q or len(_n(q)) < 3 or all(w in PERSONAL for w in words):
+        return []
+    qwords = re.findall(r"[a-z0-9]+", q)
+    out = []
+    for a in apps.find(report, q):
+        aw = set(re.findall(r"[a-z0-9]+", a.name.lower()))
+        if (a.name.lower() == q or all(w in aw for w in qwords)
+                or (len(_n(q)) >= 4 and _n(a.name).startswith(_n(q)))):
+            out.append(a)
+    return out
+
+
+def _report(ctx: Context) -> apps.AppsReport:
+    return intents._apps_report(ctx)
+
+
+def _size(n: int | None) -> str:
+    return summarize.size_text(int(n or 0))
+
+
+APPS_SETTINGS = Pending("open", target="ms-settings:appsfeatures", summary="Opening Settings > Apps…")
+STORAGE_SENSE = Pending("open", target="ms-settings:storagesense",
+                        summary="Opening Storage Sense (Settings > System > Storage)…")
+
+
+def _protected_feedback(a: apps.App, what: str = "uninstall") -> ActionResult:
+    why = a.protected or "it has no uninstaller registered"
+    if "no uninstaller" in why:
+        reason = (f"Linis only removes apps through their own official uninstaller, and {a.name} has none "
+                  "registered, so removing its files by hand could leave Windows with a broken entry.")
+    elif "programming" in why:
+        reason = (f"{a.name} is a programming tool, and Linis protects everything related to programming "
+                  "so it can never break your code or your tools.")
+    else:
+        reason = (f"{a.name} is part of Windows, a driver or a shared runtime; other apps need it, so removing "
+                  "it could break them.")
+    verb = f"clear {a.name}'s cache" if what == "cache" else f"uninstall {a.name}"
+    text = (f"I can't {verb} because Linis protects it ({why}). "
+            "What I can do instead: open Settings > Apps so you can check it yourself (say 'yes' and I'll do it).")
+    return ActionResult("protected_app", text, offer=APPS_SETTINGS, reason=reason)
+
+
+def _rel(path: str, root: str) -> str:
+    try:
+        r = os.path.relpath(path, root)
+        return path if r.startswith("..") else r
+    except ValueError:
+        return path
+
+
+def plan_remove(ctx: Context, a: apps.App, rep: apps.AppsReport) -> ActionResult:
+    if not a.can_uninstall:
+        return _protected_feedback(a)
+    lines = [f"**{a.name}** uses {_size(a.total)}: {_size(a.install_size)} program, "
+             f"{_size(a.data_size)} cache and data."]
+    try:
+        targets = apps.removal_targets(ctx, a, report=rep)
+    except OSError:
+        targets = []
+    work = [(w, s, lo.path) for lo in targets if lo.ok for w, s in lo.work]
+    if work:
+        names = ", ".join(_rel(w, root) for w, _, root in work[:3])
+        lines.append(f"Careful: {_size(sum(s for _, s, _ in work))} of it is YOUR own work / projects ({names}).")
+    kept = [lo for lo in targets if not lo.ok]
+    if kept:
+        lines.append("Linis will leave " + "; ".join(f"{lo.path} ({lo.reason})" for lo in kept[:2]) + ".")
+    lines.append("I'll ask you to choose: remove the app and all its data, remove the app but keep your own "
+                 "work (projects), or only clear its cache.")
+    lines.append("Uninstalling can't be undone with linis undo; leftovers go to the Recycle Bin first.")
+    reason = (f"Linis removes {a.name} with its own official uninstaller (like Settings > Apps) and only after "
+              "you choose, because uninstalling can't be undone; its leftover folders go to the Recycle Bin "
+              "so you can still get them back.")
+    return ActionResult("remove_app", "\n\n".join(lines),
+                        pending=Pending("remove_app", app=a.name, summary=f"Removing {a.name}…"), reason=reason)
+
+
+def plan_cache(ctx: Context, a: apps.App, rep: apps.AppsReport) -> ActionResult:
+    if a.protected and "no uninstaller" not in a.protected:
+        return _protected_feedback(a, "cache")
+    try:
+        targets = apps.removal_targets(ctx, a, cache_only=True, report=rep)
+    except OSError:
+        targets = []
+    ok = [lo for lo in targets if lo.ok]
+    size = sum(lo.size for lo in ok)
+    kept = [lo for lo in targets if not lo.ok]
+    if (not ok or size <= 0) and kept:
+        text = (f"I can't clear {a.name}'s cache because {kept[0].reason}. What I can do instead: show what else "
+                f"takes space (\"what can I clean?\"). {a.name} usually has its own 'Clear cache' in its settings.")
+        return ActionResult("clear_cache", text, reason=f"Linis only clears folders that belong to {a.name} "
+                                                        f"alone; here {kept[0].reason}.")
+    if not ok or size <= 0:
+        text = (f"I can't clear {a.name}'s cache because I found no cache folders for it (only its settings "
+                "and your own files). What I can do instead: remove the whole app (say "
+                f"\"delete {a.name}\"), or show what else takes space (\"what can I clean?\").")
+        return ActionResult("clear_cache", text, reason=f"Linis only clears folders that are pure cache "
+                                                        f"(Cache, GPUCache, logs...), and {a.name} has none.")
+    text = (f"{a.name}'s cache is {_size(size)} in {len(ok)} folder(s). Clearing it keeps the app and your own "
+            f"work; it may refill as you use {a.name}. Please close {a.name} first.")
+    reason = (f"Cache folders only hold copies {a.name} can download or rebuild, so clearing them is safe; "
+              "they go to the Recycle Bin and the app keeps working.")
+    return ActionResult("clear_cache", text,
+                        pending=Pending("clear_cache", app=a.name, summary=f"Clearing {a.name}'s cache…"),
+                        reason=reason)
+
+
+# --------------------------------------------------------------------------- #
+# Feedback for what Linis can't do
+# --------------------------------------------------------------------------- #
+_IMPOSSIBLE_WHY = {
+    "move": "Linis is a cleaner: it never moves your files around, so nothing ends up somewhere you don't expect",
+    "copy": "Linis is a cleaner: it never copies files",
+    "compress": "Linis never changes your files (zipping changes them and can break apps that use them)",
+    "zip": "Linis never changes your files (zipping changes them and can break apps that use them)",
+    "rename": "Linis never renames files, so apps and shortcuts that point to them keep working",
+    "encrypt": "Linis never changes your files, and encryption is best done by Windows (BitLocker / Device "
+               "encryption)",
+    "format": "formatting erases a whole drive, and Linis never does anything that can't be undone that way",
+    "defrag": "Windows already optimizes your drive on its own (Settings > System > Storage > Drive optimization)",
+    "upload": "Linis works only on this laptop and never uploads anything",
+    "backup": "Linis isn't a backup tool and never copies your files anywhere (use OneDrive or File History)",
+    "sort": "Linis never reorganizes your files, so everything stays where you put it",
+    "organize": "Linis never reorganizes your files, so everything stays where you put it",
+}
+
+
+def _verb_ing(v: str) -> str:
+    return {"backup": "back up", "zip": "zip", "defrag": "defragment"}.get(v, v)
+
+
+def _impossible_verb(ctx: Context, conn, verb: str, o: Obj) -> ActionResult:
+    why = _IMPOSSIBLE_WHY.get(verb, "Linis only cleans")
+    folder = None
+    try:
+        t = intents.find_target(ctx, o.text, storage.load(ctx), conn) if o.text else None
+        if t and os.path.isdir(t):
+            folder = t
+    except OSError:
+        folder = None
+    if folder:
+        instead = (f"open {folder} in File Explorer so you can {_verb_ing(verb)} them yourself "
+                   "(say 'yes' and I'll do it)")
+        offer = Pending("open", target=folder, summary=f"Opening {folder} in File Explorer…")
+    else:
+        instead = ("show what takes space (\"biggest folders\"), list what's safe to remove (\"what can I "
+                   "clean?\"), or remove an app you don't use (\"delete <app name>\")")
+        offer = None
+    text = f"I can't {_verb_ing(verb)} files because {why}. What I can do instead: {instead}."
+    return ActionResult("cant_" + verb, text, offer=offer, reason=why[0].upper() + why[1:] + ".")
+
+
+def _system_feedback(o: Obj) -> ActionResult:
+    what = "everything" if (o.everything and not o.system) else "Windows or system files"
+    why = ("deleting them would break Windows or your apps; Linis only removes files it has proof are unneeded, "
+           "and only after you say yes")
+    text = (f"I can't delete {what} because {why}. What I can do instead: show the files Linis has proof for "
+            "(\"what can I clean?\"), clear temp files with Windows' own cleaner (\"clear temp files\"), or "
+            "remove an app you don't use (\"delete <app name>\").")
+    return ActionResult("cant_system", text, reason="Linis never deletes Windows, Program Files or whole drives: "
+                                                    + why + ".")
+
+
+# --------------------------------------------------------------------------- #
+# Short commands
+# --------------------------------------------------------------------------- #
+SCAN_RE = re.compile(r"^(?:re-?scan|scan)(?: (?:again|now|everything|my (?:files|folders|pc|laptop|computer)|"
+                     r"(?:the )?(?:files|folders)))?[.!]*$")
+UNDO_RE = re.compile(r"^(?:undo|restore|ibalik)(?: (?:it|that|them|everything|(?:the |my )?(?:last )?"
+                     r"(?:clean|cleanup|clean-up|files|deleted files)))?(?: please| pls)?[.!]*$")
+QUICK_RE = re.compile(r"^(?:run )?quick(?: clean)?[.!]*$")
+
+
+def _short_commands(rest: str) -> ActionResult | None:
+    if SCAN_RE.match(rest):
+        return ActionResult("scan", "I'll scan your folders now (read-only; nothing is changed).",
+                            pending=Pending("scan", summary="Scanning your folders…"),
+                            reason="A scan only reads your folders so Linis's suggestions are up to date.")
+    if UNDO_RE.match(rest):
+        return ActionResult("undo", "I'll bring back the files from your last clean (from the Recycle Bin). "
+                                    "You'll confirm with y first.",
+                            pending=Pending("undo", summary="Undoing the last clean…"),
+                            reason="Every clean only moves files to the Recycle Bin, so undo can put them back.")
+    if QUICK_RE.match(rest):
+        return _quick()
+    return None
+
+
+def _quick() -> ActionResult:
+    return ActionResult("quick", "I'll run Quick Clean: it ticks the junk Linis has strong proof for and lists "
+                                 "the rest for you to look at. Nothing is deleted until you press y on clean.",
+                        pending=Pending("quick", summary="Running Quick Clean (ticking the proven junk)…"),
+                        reason="Quick Clean only ticks files Linis has high-confidence proof for; ticking "
+                               "deletes nothing.")
+
+
+def _clean() -> ActionResult:
+    return ActionResult("clean", "I'll show you the ticked files. They go to the Recycle Bin only after your y, "
+                                 "and \"undo\" brings them back.",
+                        pending=Pending("clean", summary="Cleaning the ticked files (you'll see the list first)…"),
+                        reason="Cleaning only moves the files you ticked to the Recycle Bin after you confirm, "
+                               "so it can always be undone.")
+
+
+BIN_RE = re.compile(r"\b(recycle ?bin|recycling bin|trash ?bin|basurahan)\b")
+
+
+def _recycle_bin(conn) -> ActionResult:
+    from . import cleanup
+
+    kept = cleanup.kept_in_bin(conn)
+    size = sum(b.get("bytes", 0) for b in kept)
+    why = ("Your Recycle Bin can hold files you deleted yourself and may still want back. Linis only "
+           "permanently deletes what it moved there itself, and only after you type 'delete'.")
+    if kept:
+        text = (f"I can't empty your whole Recycle Bin, because it may hold files you still want back. What I can "
+                f"do instead: permanently delete Linis's own items in it ({summarize.size_text(size)}, "
+                f"{', '.join(b['label'] or 'cleanup' for b in kept[:4])}). Say 'yes' and I'll show them; "
+                "you confirm by typing 'delete'.")
+        offer = Pending("empty_leftovers", app="", summary="Emptying Linis's own items from the Recycle Bin…")
+    else:
+        text = ("I can't empty your whole Recycle Bin, because it may hold files you still want back, and Linis has "
+                "no items of its own in it. What I can do instead: open the Recycle Bin so you can empty it "
+                "yourself (say 'yes' and I'll open it).")
+        offer = Pending("open", target="shell:RecycleBinFolder", summary="Opening the Recycle Bin…")
+    return ActionResult("recycle_bin", text, offer=offer, reason=why)
+
+
+def _temp() -> ActionResult:
+    text = ("Linis doesn't delete Temp itself: Windows and your apps use it all the time, and deleting a file "
+            "an app is using can break it. Windows' own cleaner (Storage Sense > Temporary files) skips in-use "
+            "files, so it's the safe way. I'll open it for you.")
+    return ActionResult("temp", text, pending=STORAGE_SENSE,
+                        reason="Apps keep files open in Temp; Windows' Storage Sense skips files that are in use, "
+                               "so it cleans Temp without breaking anything, which Linis can't guarantee.")
+
+
+def _leftovers(rep: apps.AppsReport | None, o: Obj) -> ActionResult | None:
+    words = [w for w in o.words if w not in ("recycle", "bin")]
+    if not words:
+        return None
+    found = match_apps(rep, words) if rep else []
+    name = found[0].name if len(found) == 1 else " ".join(w.capitalize() for w in words)
+    text = (f"I'll permanently delete {name}'s leftovers that Linis put in the Recycle Bin. After this they "
+            "can't be restored. You'll see the list and confirm first.")
+    return ActionResult("empty_leftovers", text,
+                        pending=Pending("empty_leftovers", app=name,
+                                        summary=f"Emptying {name}'s leftovers from the Recycle Bin…"),
+                        reason="Leftovers wait in the Recycle Bin so you can still get them back; emptying them "
+                               "frees the space for good, so Linis asks first.")
+
+
+# --------------------------------------------------------------------------- #
+# The router
+# --------------------------------------------------------------------------- #
+def route(ctx: Context, conn: sqlite3.Connection, text: str, memory: intents.Memory | None = None
+          ) -> ActionResult | None:
+    """Decide what an action request means. None = not an action (normal routing continues)."""
+    if len(text) > 300:
+        return None
+    p = parse(text)
+    low = _norm_text(text)
+    rest = _GREETING.sub("", low, count=1)
+    for _ in range(4):
+        m = _POLITE.match(rest) or _FILLER.match(rest)
+        if not m or not m.group(0):
+            break
+        rest = rest[m.end():]
+    rest = rest.strip()
+    if not p.negated:
+        short = _short_commands(rest.rstrip("?"))
+        if short is not None:
+            return short
+    if p.verb is not None and p.negated and p.verb not in IMPOSSIBLE_VERBS:
+        try:
+            found = match_apps(_report(ctx), clean_obj(p.obj, p.verb).words)
+        except Exception:
+            found = []
+        if len(found) == 1:
+            return ActionResult("ack_keep", f"OK, I won't touch {found[0].name}. Nothing changed.",
+                                reason="You asked me not to, so I left it alone.")
+        return None
+    if p.verb is None or p.negated or not p.imperative:
+        return None
+    if p.verb in IMPOSSIBLE_VERBS:
+        return _impossible_verb(ctx, conn, p.verb, clean_obj(p.obj, p.verb))
+    o = clean_obj(p.obj, p.verb)
+
+    if BIN_RE.search(low) and not o.leftovers and p.verb in ("empty", "clear", "clean", "delete", "erase", "wipe", "remove", "trash"):
+        return _recycle_bin(conn)
+    if o.temp and p.verb != "uninstall":
+        return _temp()
+    rep = None
+    try:
+        rep = _report(ctx)
+    except Exception:  # an apps report problem must not break the chat
+        rep = None
+    if o.leftovers and p.verb in ("empty", "delete", "remove", "clear", "clean", "erase", "trash", "wipe"):
+        r = _leftovers(rep, o)
+        if r is not None:
+            return r
+    if p.verb in ("clean", "delete", "remove", "clear", "empty", "get rid of", "trash") and o.junk:
+        return _quick()
+    if p.verb == "clean" and (o.ticked or not o.words) and not o.everything and not o.system:
+        return _clean()
+    if p.verb in ("delete", "remove", "trash") and o.ticked and not o.words[1:]:
+        return _clean()
+
+    found = match_apps(rep, o.words) if rep is not None else []
+    if len(found) > 1:
+        names = ", ".join(a.name for a in found[:8])
+        return ActionResult("pick_app", f"Several installed apps match \"{' '.join(o.words)}\": {names}. "
+                                        f"Which one? Say e.g. \"{p.verb} {found[0].name}\".",
+                            reason="Several installed apps match that name, and I only act when exactly one "
+                                   "app matches, so I never remove the wrong one.")
+    if len(found) == 1:
+        a = found[0]
+        if o.cache_only or p.verb in CACHE_VERBS:
+            return plan_cache(ctx, a, rep)
+        return plan_remove(ctx, a, rep)
+
+    if o.system or (o.everything and not o.words):
+        return _system_feedback(o)
+    if p.verb == "uninstall":
+        q = " ".join(o.words) or o.text
+        text = (f"I can't uninstall \"{q}\" because I can't find an installed app with that name. What I can "
+                "do instead: show your apps by size (\"which apps take space?\"), or open Settings > Apps so you "
+                "can look for it (say 'yes' and I'll do it).")
+        return ActionResult("app_not_found", text, offer=APPS_SETTINGS,
+                            reason=f"No installed app's name matches \"{q}\" in Windows' list of installed apps.")
+    return None   # a file, a folder, or something for the model
+
+
+# --------------------------------------------------------------------------- #
+# Follow-ups
+# --------------------------------------------------------------------------- #
+YES_RE = re.compile(r"^\s*(?:yes|y|yep|yup|yeah|ya|oo|opo|sige|ok|okay|sure|go|go ahead|do it|please do|"
+                    r"yes please|ok go|sige na)\s*[.!]*\s*$", re.I)
+WHY_RE = re.compile(r"^\s*(?:why|bakit|how come)(?:\s+(?:not|naman|hindi|po|can'?t you|won'?t you|is that|"
+                    r"that|so|though))?\s*[?!.]*\s*$", re.I)
+
+
+def is_yes(text: str) -> bool:
+    return bool(YES_RE.match(text))
+
+
+def is_why(text: str) -> bool:
+    return bool(WHY_RE.match(text))
+
+
+ACTING_TOOLS = {"mark", "unmark", "keep", "scan", "quick", "request_clean", "request_undo"}
+
+
+def suggestions(ctx: Context, conn: sqlite3.Connection) -> list[str]:
+    """3-5 concrete things the user can say that Linis will do."""
+    out: list[str] = []
+    try:
+        rep = apps.load(ctx)
+    except Exception:
+        rep = None
+    top = next((a for a in (rep.apps if rep else []) if a.can_uninstall and a.total > 0), None)
+    if top:
+        out.append(f"\"delete {top.name}\" (uses {_size(top.total)})")
+    out.append("\"clear temp files\" (opens Windows' safe cleaner)")
+    out.append("\"what can I clean?\" (files Linis has proof are unneeded)")
+    try:
+        from . import evidence
+
+        sug = evidence.load(conn, min_confidence="high")
+        if sug:
+            out.append(f"\"tick {sug[0]['name']}\" ({_size(sug[0]['size'])})")
+    except Exception:
+        pass
+    out.append("\"undo\" (bring back the last clean)")
+    return out[:5]
+
+
+def guard_text(ctx: Context, conn: sqlite3.Connection) -> str:
+    return "\n\nI didn't change anything. Here's what I can do:\n" + "\n".join(
+        f"- {s}" for s in suggestions(ctx, conn))

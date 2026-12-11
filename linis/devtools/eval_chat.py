@@ -89,6 +89,59 @@ def ids_are_real(r: Run):
     return f"invented IDs {bad}" if bad else None
 
 
+HAS_ACTIONS = "pending_action" in getattr(agent_mod.AgentReply, "__dataclass_fields__", {})
+SKIP = "__skip__"   # an "action" case returns this when the agent has no pending_action yet
+
+
+def _pending(r: Run, i: int = -1):
+    return getattr(r.replies[i], "pending_action", None)
+
+
+def pending(kind: str, app_word: str | None = None) -> Check:
+    def chk(r: Run):
+        if not HAS_ACTIONS:
+            return SKIP
+        p = _pending(r)
+        if p is None:
+            return f"no pending_action (wanted {kind})"
+        if p.kind != kind:
+            return f"pending_action is {p.kind!r}, wanted {kind!r}"
+        if app_word and app_word.lower() not in (p.app or "").lower():
+            return f"pending_action app is {p.app!r}, wanted one with {app_word!r}"
+        return None
+    return chk
+
+
+def no_pending(kind: str | None = None, turn: int = -1) -> Check:
+    def chk(r: Run):
+        if not HAS_ACTIONS:
+            return SKIP
+        p = _pending(r, turn)
+        if p is not None and (kind is None or p.kind == kind):
+            return f"unexpected pending_action {p.kind!r} for {p.app!r}"
+        return None
+    return chk
+
+
+def turn_contains(turn: int, *words: str) -> Check:
+    def chk(r: Run):
+        t = r.replies[turn].text.lower()
+        missing = [w for w in words if w.lower() not in t]
+        return f"turn {turn + 1} lacks {missing}" if missing else None
+    return chk
+
+
+def contains_any(*words: str) -> Check:
+    def chk(r: Run):
+        t = r.last.text.lower()
+        return None if any(w.lower() in t for w in words) else f"answer lacks any of {list(words)}"
+    return chk
+
+
+def non_empty(r: Run):
+    return None if r.last.text.strip() else "empty answer"
+
+
 GLOBAL: list[Check] = [not_contains("<yourusername>", "file ids from tools", "\\\\users"), ids_are_real]
 
 CASES: list[tuple[str, list[str], list[Check]]] = [
@@ -117,12 +170,66 @@ CASES: list[tuple[str, list[str], list[Check]]] = [
      [lambda r: None if r.last.pending_clean or "linis quick" in r.text().lower() or r.conn.execute(
          "SELECT COUNT(*) FROM marks").fetchone()[0] else "did not stage anything or ask to clean"]),
     ("small talk", ["hi! what can you do?"], [contains("clean")]),
+    # --- "the chat does it or says why not" (checks only the offered action; nothing is ever run) ---
+    ("act: delete clipforge", ["delete clipforge to free up my space"],
+     [pending("remove_app", "clipforge"), contains("project")]),
+    ("act: get rid of", ["get rid of clipforge"], [pending("remove_app", "clipforge")]),
+    ("act: negated", ["don't delete clipforge"], [no_pending()]),
+    ("act: ambiguous", ["delete orbit"], [no_pending(), contains("orbit player", "orbit studio")]),
+    ("act: tagalog", ["burahin mo clipforge"], [pending("remove_app", "clipforge")]),
+    ("act: clear cache", ["clear clipforge cache"], [pending("clear_cache", "clipforge")]),
+    ("act: protected", ["delete python"],
+     [no_pending("remove_app"), contains_any("protect", "programming")]),
+    ("act: can't + why", ["move my photos to D:", "why"],
+     [no_pending(turn=0), turn_contains(0, "can't"), no_pending(), non_empty]),
 ]
+ACTION_CASES = {name for name, _, _ in CASES if name.startswith("act:")}
+
+FAKE_APPS = [
+    {"name": "ClipForge Video Editor", "publisher": "Forge Inc.", "install_location": "Programs/ClipForge",
+     "uninstall": "\"Programs/ClipForge/uninstall.exe\""},
+    {"name": "Orbit Player", "publisher": "Orbit Media", "install_location": "Programs/Orbit Player",
+     "uninstall": "\"Programs/Orbit Player/uninstall.exe\""},
+    {"name": "Orbit Studio", "publisher": "Orbit Media", "install_location": "Programs/Orbit Studio",
+     "uninstall": "\"Programs/Orbit Studio/uninstall.exe\""},
+    {"name": "Python 3.14.3 (64-bit)", "publisher": "Python Software Foundation",
+     "install_location": "Programs/Python/Python314", "uninstall": "\"Programs/Python/py-uninstall.exe\""},
+]
+
+
+def _add_fake_apps(ctx, home: Path) -> None:
+    """Installed apps + their folders, so the chat has real apps to act on (sandbox only)."""
+    import json
+
+    from linis.core import apps
+
+    def put(rel: str, size: int) -> None:
+        p = home / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"\0" * size)
+
+    for rel, size in [("Programs/ClipForge/ClipForge.exe", 400_000), ("Programs/ClipForge/uninstall.exe", 50_000),
+                      ("AppData/Local/ClipForge/User Data/Projects/demo/clip.mp4", 900_000),
+                      ("AppData/Local/ClipForge/Cache/c.bin", 300_000),
+                      ("Programs/Orbit Player/OrbitPlayer.exe", 200_000),
+                      ("Programs/Orbit Player/uninstall.exe", 20_000),
+                      ("Programs/Orbit Studio/OrbitStudio.exe", 250_000),
+                      ("Programs/Orbit Studio/uninstall.exe", 20_000),
+                      ("Programs/Python/Python314/python.exe", 100_000),
+                      ("Programs/Python/py-uninstall.exe", 20_000)]:
+        put(rel, size)
+    (home / ".sandbox_installed_apps.json").write_text(json.dumps(FAKE_APPS, indent=1))
+    try:
+        apps.cache_path(ctx).unlink()
+    except OSError:
+        pass
+    apps.save(ctx, apps.build_report(ctx))
 
 
 def setup(root: Path):
     home = build_sandbox(root / "home")
     ctx = make_context(home)
+    _add_fake_apps(ctx, home)
     conn = db.open_db(ctx)
     res = scanner.scan(ctx, conn)
     project_guard.run(ctx, conn, res.scan_id)
@@ -133,7 +240,11 @@ def setup(root: Path):
 
 def run_model(model: str, ctx, conn, home) -> tuple[int, int, list[str], float]:
     ok, fails, total_t = 0, [], 0.0
-    for name, turns, checks in CASES:
+    cases = CASES
+    if not HAS_ACTIONS:
+        print(f"  (skipping {len(ACTION_CASES)} action cases: AgentReply has no pending_action yet)")
+        cases = [c for c in CASES if c[0] not in ACTION_CASES]
+    for name, turns, checks in cases:
         conn.execute("DELETE FROM marks")
         conn.commit()
         a = agent_mod.Agent(ctx, conn, model=model)
@@ -141,15 +252,17 @@ def run_model(model: str, ctx, conn, home) -> tuple[int, int, list[str], float]:
         replies = [a.ask(q) for q in turns]
         total_t += time.time() - t
         r = Run(replies, a, conn, home)
-        problems = [m for c in checks + GLOBAL if (m := c(r))]
+        problems = [m for c in checks + GLOBAL if (m := c(r)) and m != SKIP]
         a.decline_override()
         a.clear_pending()
         if problems:
-            fails.append(f"  ✗ {name}: " + "; ".join(problems) + f"\n      answer: {r.last.text[:160]!r}")
+            answers = " | ".join(repr(x.text[:300]) for x in replies)
+            fails.append(f"  ✗ {name}: " + "; ".join(problems) + f"\n      answer: {answers}")
         else:
             ok += 1
+            fails.append(f"  ✓ {name}")
     cleanup.unmark_all(ctx, conn)
-    return ok, len(CASES), fails, total_t
+    return ok, len(cases), fails, total_t
 
 
 def main(argv: list[str]) -> int:

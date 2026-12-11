@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from . import (ai_summary, audit, classifier, cleanup, db, evidence, intents, llm as llm_module, project_guard,
+from . import (actions, ai_summary, audit, classifier, cleanup, db, evidence, intents, llm as llm_module, project_guard,
                scanner, storage, summarize)
 from .config import Context, is_within
 
@@ -47,6 +47,7 @@ SYSTEM_PROMPT = """You are Linis's assistant. Linis is a safe file cleaner on th
 Rules:
 - Use the tools to get facts. Never invent file IDs, names, sizes or reasons: only use what tools returned.
 - You may scan, explain files, mark or unmark files, keep files, and run quick.
+- If the user wants to remove an app, tell them to say "delete <app name>" (or "clear <app> cache"): Linis then shows the plan and asks them. If they want Windows' temporary files cleaned, tell them to say "clear temp files".
 - You can NEVER delete anything. To clean marked files call request_clean; the user then reviews the list and must press y. To undo the last clean call request_undo; the user must press y.
 - Marking only stages files. Nothing is deleted until the user confirms.
 - When the user asks to tick, mark or delete specific files, CALL mark with their IDs (or their exact file names if you do not have the IDs). Do not just ask "should I mark it?". The mark tool itself checks safety and tells you if the user must decide.
@@ -78,6 +79,7 @@ class AgentReply:
     error: str | None = None                                       # LLMError kind, if the model failed
     tables: list = field(default_factory=list)                     # intents.Table, computed by code
     model: str | None = None                                       # which local model answered (None = code)
+    pending_action: "actions.Pending | None" = None                # the terminal asks the user, then acts
 
 
 # =========================================================================== #
@@ -672,6 +674,8 @@ class Agent:
         self.pending_undo: int | None = None
         self.pending_overrides: dict[int, dict] = {}
         self.memory = intents.Memory()
+        self.pending_action: actions.Pending | None = None
+        self.turn = 0
         self.known_ids: dict[int, str] = {}
         self._injected = llm is not None
 
@@ -706,6 +710,7 @@ class Agent:
     def clear_pending(self) -> None:
         self.pending_clean = False
         self.pending_undo = None
+        self.pending_action = None
 
     # ---- tools ---------------------------------------------------------------
     def run_tool(self, name: str, args: Any) -> dict:
@@ -764,7 +769,8 @@ class Agent:
     def _reply(self, text: str, calls: list[dict], error: str | None = None) -> AgentReply:
         return AgentReply(text=text, tool_calls=calls, pending_clean=self.pending_clean,
                           pending_undo=self.pending_undo,
-                          pending_overrides=[dict(v) for v in self.pending_overrides.values()], error=error)
+                          pending_overrides=[dict(v) for v in self.pending_overrides.values()], error=error,
+                          pending_action=self.pending_action)
 
     @staticmethod
     def _text_tool_call(content: str) -> list[dict]:
@@ -831,10 +837,51 @@ class Agent:
         self.history = self.history[-HISTORY_MESSAGES:]
         return AgentReply(text=text_out, tool_calls=[{"name": "mark", "args": {"ids": ids}}] if ids else [],
                           pending_clean=self.pending_clean, pending_undo=self.pending_undo,
-                          pending_overrides=[dict(v) for v in self.pending_overrides.values()])
+                          pending_overrides=[dict(v) for v in self.pending_overrides.values()],
+                          pending_action=self.pending_action)
+
+    def _code_reply(self, user_text: str, text: str) -> AgentReply:
+        self.history += [{"role": "user", "content": user_text}, {"role": "assistant", "content": text[:HISTORY_CHARS]}]
+        self.history = self.history[-HISTORY_MESSAGES:]
+        return self._reply(text, [])
+
+    def _actions_first(self, user_text: str) -> AgentReply | None:
+        """Offers ('yes'), 'why?' about the last code answer, and action requests ('delete CapCut')."""
+        mem = self.memory
+        if mem.offer is not None and actions.is_yes(user_text):
+            offer, mem.offer = mem.offer, None
+            self.pending_action = offer
+            audit.log(self.ctx, "agent_action", name="offer_accepted", kind=offer.kind)
+            return self._code_reply(user_text, f"OK — {offer.summary}")
+        if actions.is_why(user_text):
+            if mem.last_reason and mem.last_reason_turn == self.turn - 1:
+                return self._code_reply(user_text, mem.last_reason)
+            mem.offer = None                  # an old offer never survives a turn that isn't "yes"
+            return None                       # the model explains its own answers
+        mem.offer = None                      # anything else drops a stale offer
+        try:
+            res = actions.route(self.ctx, self.conn, user_text, mem)
+        except Exception as e:  # never let the action router break the chat
+            audit.log(self.ctx, "agent_actions_error", error=type(e).__name__)
+            return None
+        if res is None:
+            return None
+        audit.log(self.ctx, "agent_action", name=res.name, kind=res.pending.kind if res.pending else None,
+                  app=res.pending.app if res.pending else None)
+        self.pending_action = res.pending
+        mem.offer = res.offer
+        if res.reason:
+            mem.last_reason, mem.last_reason_turn = res.reason, self.turn
+        return self._code_reply(user_text, res.text)
 
     def ask(self, user_text: str, on_token: Callable[[str], None] | None = None) -> AgentReply:
-        # 0. "tick X" / "mark it anyway": the safety code decides and argues, not the model.
+        self.turn += 1
+        self.pending_action = None            # one pending at a time; never carried over
+        # 0a. "delete CapCut", "clear temp files", "yes", "why?": decided by code (the terminal asks and acts).
+        early = self._actions_first(user_text)
+        if early is not None:
+            return early
+        # 0b. "tick X" / "mark it anyway": the safety code decides and argues, not the model.
         direct = self._direct_mark(user_text)
         if direct is not None:
             return direct
@@ -892,6 +939,15 @@ class Agent:
                     "Ask me to continue, or try a slash command.")
         self.known_ids.update(seen)  # real IDs go in the grounding message, never in what the model says
         text = clean_text(text, self.ctx)
+        # The user asked to DO something, and nothing was done: say so, with things Linis can do.
+        p = actions.parse(user_text)
+        acted = any(c["name"] in actions.ACTING_TOOLS for c in calls_made)
+        if (p.imperative and not p.negated and not acted and not self.pending_clean and self.pending_undo is None
+                and not self.pending_overrides and self.pending_action is None):
+            try:
+                text += actions.guard_text(self.ctx, self.conn)
+            except Exception as e:
+                audit.log(self.ctx, "agent_guard_error", error=type(e).__name__)
         self.history += [{"role": "user", "content": user_text}, {"role": "assistant", "content": text}]
         self.history = self.history[-HISTORY_MESSAGES:]
         reply = self._reply(text, calls_made)

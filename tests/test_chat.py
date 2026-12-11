@@ -53,7 +53,7 @@ def test_chat_slash_commands_need_no_ai(sandbox, fake):
     a = fake()
     r = run(sandbox, "chat", input="/help\n/status\n/exit\n")
     assert r.exit_code == 0, r.output
-    assert "never delete" in r.output and "Slash commands" in r.output
+    assert "Nothing is removed without your answer" in r.output and "Slash commands" in r.output
     assert a.asked == []
 
 

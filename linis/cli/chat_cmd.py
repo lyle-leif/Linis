@@ -1,9 +1,11 @@
 """``linis chat`` and ``linis do "<task>"`` — talk to a free, local assistant.
 
 The assistant (``core/agent.py``) runs on Ollama on this laptop. It can look
-things up, scan, and tick files, and it argues back with evidence. It can NEVER
-delete: when it wants to clean, this terminal shows the normal ``linis clean``
-list and *you* press y (PRD S14). Slash commands skip the model entirely.
+things up, scan, and tick files, and it argues back with evidence. The model itself
+can never delete. Requests like "delete CapCut" or "clean" become actions that THIS
+terminal carries out only after your answer (y, a choice, or the typed word
+``delete`` for anything permanent) — PRD S14, S17, S19. Anything it can't do gets a
+reason and an alternative. Slash commands skip the model entirely.
 """
 
 from __future__ import annotations
@@ -19,7 +21,9 @@ from .ui import console
 HELP = """[title]Slash commands[/] (work even without the AI):
   /status  /scan  /quick  /browse  /review  /clean  /undo  /storage  /help  /exit
 Anything else is sent to the assistant. Examples:
-  [silver]what is taking space?[/]   [silver]clean my downloads[/]   [silver]why can't I delete hello-repo?[/]"""
+  [silver]what is taking space?[/]   [silver]which apps take the most space?[/]   [silver]why can't I delete hello-repo?[/]
+Ask it to do things (it asks you first):
+  [silver]delete CapCut[/]   [silver]clear Discord cache[/]   [silver]clear temp files[/]   [silver]scan[/]   [silver]undo[/]   [silver]empty CapCut leftovers[/]"""
 
 
 def _yes(question: str) -> bool:
@@ -98,8 +102,84 @@ def _handle_reply(agent, reply) -> None:
                 undo(batch=batch)
             except typer.Exit:
                 pass
+    pa = getattr(reply, "pending_action", None)
+    if pa is not None:
+        _do_action(agent, pa)
     if hasattr(agent, "clear_pending"):
         agent.clear_pending()
+
+
+def _do_action(agent, pa) -> None:
+    """Carry out what the assistant proposed. Every step that changes something asks YOU first."""
+    from linis.core import db
+
+    from . import app_removal
+    from .main import get_ctx
+
+    ctx = get_ctx()
+    conn = getattr(agent, "conn", None) or db.open_db(ctx)
+    kind = pa.kind
+    try:
+        if kind == "remove_app":
+            app_removal.remove_app_flow(ctx, conn, pa.app)            # shows the choices; you pick 1/2/3/N
+        elif kind == "clear_cache":
+            if _yes(f"Clear {pa.app}'s cache? (it goes to the Recycle Bin)"):
+                app_removal.remove_app_flow(ctx, conn, pa.app, mode="cache")
+            else:
+                console.print("[muted]Cancelled. Nothing changed.[/]")
+        elif kind == "empty_leftovers":
+            app_removal.empty_leftovers_flow(ctx, conn, pa.app or "")
+        elif kind == "open":
+            if _yes(pa.summary.rstrip("….") + "?"):
+                console.print(f"[silver]{escape(pa.summary)}[/]")
+                _open(pa.target)
+                console.print("[muted]Opened it for you. Linis itself changed nothing.[/]")
+            else:
+                console.print("[muted]Cancelled.[/]")
+        elif kind == "scan":
+            from .scan_cmd import scan
+
+            console.print(f"[silver]{escape(pa.summary or 'Scanning…')}[/]")
+            scan(paths=None)
+        elif kind == "quick":
+            if _yes("Tick the files Linis has proof for (high confidence)? Nothing is deleted yet."):
+                from .review_cmd import quick
+
+                quick(no_review=False)
+            else:
+                console.print("[muted]Cancelled.[/]")
+        elif kind == "clean":
+            from .clean_cmd import clean
+
+            clean(dry_run=False)            # shows the list and asks y/N itself
+        elif kind == "undo":
+            from linis.core import cleanup
+
+            bid = cleanup.last_undoable_batch(conn)
+            row = conn.execute("SELECT label FROM batches WHERE id = ?", (bid,)).fetchone() if bid else None
+            what = f"#{bid}" + (f" ({row['label']})" if row and row["label"] else " (the last clean)") if bid else ""
+            if not bid:
+                console.print("[muted]Nothing to undo.[/]")
+            elif _yes(f"Undo {what} — restore from the Recycle Bin?"):
+                from .clean_cmd import undo
+
+                undo(batch=bid)
+            else:
+                console.print("[muted]Cancelled.[/]")
+        else:
+            console.print(f"[warn]I don't know how to do {escape(str(kind))} yet. Nothing changed.[/]")
+    except typer.Exit:
+        pass
+
+
+def _open(target: str | None) -> None:
+    """Open a Settings page (ms-settings:...) or a folder in File Explorer. Never runs programs."""
+    if not target:
+        return
+    import os
+
+    if target.startswith("ms-settings:") or target == "shell:RecycleBinFolder" or os.path.isdir(target):
+        os.startfile(target)  # noqa: S606 - Settings URI or a folder only
 
 
 def _print_tables(tables) -> None:
@@ -127,7 +207,8 @@ def _ask(agent, text: str) -> None:
     with console.status("[silver]thinking (local AI on this laptop)…"):
         reply = agent.ask(text)
     _print_tables(getattr(reply, "tables", None))
-    if reply.text:
+    pa = getattr(reply, "pending_action", None)
+    if reply.text and not (pa is not None and pa.kind == "remove_app"):   # the removal screen shows the plan itself
         console.print("[title]Linis[/]")
         console.print(Markdown(reply.text))
     _handle_reply(agent, reply)
@@ -155,7 +236,8 @@ def chat() -> None:
     console.print(Panel(
         f"[title]Linis assistant[/] · model [silver]{escape(str(model))}[/] · runs on this laptop, free, nothing is uploaded\n"
         "It can look, scan and tick files, and it will argue with you if something looks important.\n"
-        "[warn]It can never delete.[/] Cleaning always shows you the list and waits for your y. Undo works.\n"
+        "[warn]Nothing is removed without your answer[/] (y, a choice, or typing delete for anything permanent). "
+        "Undo works for what's in the Recycle Bin.\n"
         "[muted]Type /help for commands, /exit to leave.[/]"
         + ("\n[muted]Tip: for smarter answers run[/] ollama pull qwen2.5:7b" if model == "qwen2.5:3b" else ""),
         border_style="grey30"))
@@ -169,6 +251,8 @@ def chat() -> None:
         if not text:
             continue
         if text.startswith("/"):
+            if getattr(agent, "memory", None) is not None:
+                agent.memory.offer = None     # a slash command cancels any open offer (S19)
             if not _slash(text):
                 break
             continue

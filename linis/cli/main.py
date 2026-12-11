@@ -118,6 +118,10 @@ app.add_typer(apps_app, name="apps", rich_help_panel=LOOK)
 from .watch_cmd import watch  # noqa: E402
 
 app.command(rich_help_panel=LOOK)(watch)
+
+from .bin_cmd import bin_app  # noqa: E402
+
+app.add_typer(bin_app, name="bin", rich_help_panel=ACT)
 app.registered_commands[0].rich_help_panel = SETTINGS  # info
 
 

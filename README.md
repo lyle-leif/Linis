@@ -8,7 +8,7 @@ It finds what you can safely remove, explains **why**, and lets you decide. See 
 - **Coding projects are untouchable.** Every folder with `.git` (and every code folder) is protected. No command can delete from it.
 - **Read-only until you say so.** `scan`, `status`, `files` and the other "Look" commands never change anything.
 - **Review first, then confirm.** Nothing is deleted until you tick it, run `linis clean` and answer **y**. Big batches need the file count typed.
-- **Recycle Bin only, with Undo.** `linis undo` restores the last cleanup. Linis never deletes permanently, and it refuses a file that wouldn't fit in the bin.
+- **Recycle Bin first, with Undo.** `linis undo` restores the last cleanup. Cleaning files never deletes permanently, and refuses a file that wouldn't fit in the bin. The only permanent deletes are ones you type `delete` for: app leftovers too big for the bin, and emptying Linis's own items from the bin.
 - **Re-checked at the last second.** A file that changed after the scan, a file now inside a project, or a duplicate whose kept copy is gone or different is dropped from the batch.
 - **Everything related to programming is protected, anywhere.** Source and config files (`.py`, `.js`, `.html`, `.json`, `.sql`, `.ipynb` ...) and the setup files of developer tools (Python, Node, Git, JDK, VS Code, JetBrains IDEs, databases, Docker ...) can't be marked, moved or deleted. Parts of saved web pages are the exception.
 - **Never touched:** Windows, Program Files, AppData, dotfolders (`.ssh`, `.git` …), secrets (`.env`, keys, password vaults) and cloud-only OneDrive files.
@@ -37,7 +37,8 @@ linis undo          # changed your mind? restores the last clean
 | Look (read-only) | `scan`, `status`, `projects`, `files`, `dupes`, `show <id>`, `explain <id>`, `storage`, `apps`, `watch` |
 | Decide | `browse [folder]`, `quick`, `review [--ai]`, `mark <id…>`, `unmark <id…>`, `keep <id…>` / `keep --pattern "*.psd"` |
 | Act | `clean [--dry-run]`, `undo [batch]`, `history`, `move <id> <folder>` |
-| Assistant | `chat`, `do "<task>"` (free local AI; it can never delete) |
+| Assistant | `chat`, `do "<task>"` (free local AI; it does what you ask after your answer, or tells you why not) |
+| Recycle Bin | `bin` (Linis's own items still in the bin), `bin empty --linis-only` (typed `delete`; never the whole bin) |
 | Settings | `config folders list/add/remove/reset`, `config rules`, `config set <rule> <value>`, `info` |
 
 Every suggestion has a **confidence** level:
@@ -67,11 +68,23 @@ Model: `auto` picks the best one you have installed (`qwen2.5:7b` → `llama3.1:
 
 ## Apps that use your space
 
-`linis apps` lists your installed apps by the space they really use: the program folder **plus** their cache/data folders in AppData and ProgramData (read-only, measured on disk), with when each was last active and a tip (e.g. "clear CapCut's cache in its settings first"). `linis apps show <name>` shows where an app keeps its data.
+`linis apps` lists your installed apps by the space they really use: the program folder **plus** their cache/data folders in AppData and ProgramData (read-only, measured on disk), with when each was last active and a tip (e.g. "most of CapCut's size is your own projects, not cache"). `linis apps show <name>` shows where an app keeps its data.
 
-`linis apps uninstall <name>` shows the details, asks for your **y**, then starts the app's **own official uninstaller** (the same one Settings > Apps runs), and you click through it. Linis never deletes app files itself. Uninstalling can't be undone with `linis undo`, so Linis says so before asking. Programming tools (S12) and Windows parts, drivers and shared runtimes are never offered. Leftover folders are listed afterwards with advice, not deleted.
+`linis apps uninstall <name>` (or in the chat: *"delete CapCut"*) shows the plan and lets you choose:
 
-In the chat: *"which apps take the most space?"*, *"uninstall CapCut"* (the chat explains and gives you the command; it never uninstalls).
+1. **Remove the app and all its data**
+2. **Remove the app but keep your own work** (Linis finds folders like `User Data\Projects`, Drafts, Saves and shows their size first; for CapCut that's usually most of the space)
+3. **Only clear its cache** (Cache, GPUCache, logs…; the app stays; `--cache-only`)
+
+Then it starts the app's **own official uninstaller** (you click through it), waits until Windows confirms it's gone, re-measures what's left, and moves the leftovers to the **Recycle Bin** after your **y**. Nothing that's running, nothing another app uses, no publisher folder and no code project is ever touched. Anything too big for the Recycle Bin would be permanent, so it needs the typed word `delete`.
+
+Space only comes back when items leave the Recycle Bin, so Linis then offers to permanently delete **only its own items** from the bin (typed `delete`, never the whole bin). Kept them? Later: *"empty CapCut leftovers"* or `linis bin empty --linis-only`. Uninstalling can't be undone with `linis undo`; leftovers can, while they're in the bin.
+
+Programming tools (S12) and Windows parts, drivers and shared runtimes are never offered.
+
+### The chat does it, or tells you why not
+
+Ask in plain words (English or Tagalog: *"burahin mo capcut"*): *"delete CapCut"*, *"clear Discord cache"*, *"clear temp files"* (opens Windows' Storage Sense), *"scan"*, *"clean"*, *"undo"*, *"empty CapCut leftovers"*. Anything that changes something waits for your answer in the terminal. If Linis can't do something ("move my photos to D:"), it says why and offers what it can do; say *"why"* for the reason, *"yes"* to accept the offer.
 
 ## Watch your Downloads
 

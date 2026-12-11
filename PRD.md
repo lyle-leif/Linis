@@ -24,7 +24,7 @@ My laptop fills up with old installers, duplicate downloads, extracted archives,
 5. Be a good learning project: clean architecture, tested core, readable code.
 
 ### Non-goals (for now)
-- Permanent deletion (everything goes to the Recycle Bin).
+- Automatic or silent permanent deletion (cleaning always goes to the Recycle Bin; the only permanent deletes need the typed word `delete`, S17).
 - Uninstalling apps (Phase 4, and always through the app's own uninstaller).
 - Cleaning system folders, the registry, browser caches or Windows Update leftovers.
 - Cross-platform support.
@@ -39,7 +39,7 @@ A single user: a CS student and developer on Windows 11 with ~18 git repos sprea
 |---|---|
 | S1 | Any folder containing `.git` — **a folder or a file** (worktrees and submodules use a `.git` file) — is **protected**. No delete or move action exists for it or anything inside it. |
 | S2 | Repos with uncommitted or unpushed changes show a warning badge. |
-| S3 | "Delete" = move to the Windows **Recycle Bin**. Permanent deletion is never automatic. Before each batch, Linis checks the bin's remaining capacity and **refuses any file that would not fit**, because Windows permanently deletes files that are too large for the bin. |
+| S3 | "Delete" = move to the Windows **Recycle Bin**. Permanent deletion is never automatic: it happens only for app leftovers and Linis's own bin items, and only after the typed word `delete` (S17). Before each batch, Linis checks the bin's remaining capacity and **refuses any file that would not fit**, because Windows permanently deletes files that are too large for the bin. |
 | S4 | Two-step cleanup: files are **marked**, then reviewed in a checklist, then confirmed. **Undo** is supported. |
 | S5 | All analysis runs locally. Nothing is ever uploaded. AI only via local Ollama (`localhost`). |
 | S6 | Never touch system folders (Windows, Program Files, ProgramData, AppData) or dotfolders (`.ssh`, `.git`, `.config`, …). |
@@ -53,8 +53,9 @@ A single user: a CS student and developer on Windows 11 with ~18 git repos sprea
 | S14 | **The assistant can never delete.** It has no tool that cleans, recycles or removes files; it can only *request* a clean, and the terminal (not the model) shows the plan and waits for the human's y. Ticking a file with soft warnings needs the human's own y; hard-protected files can't be ticked at all. Every assistant tool call is logged; file contents of secrets, protected and cloud-only files never reach the model. Local Ollama only. |
 | S15 | **`linis browse` selects only inside the scan folders.** Any folder may be viewed; files outside the scan folders, in projects, programming files, secrets and dotfolders are shown locked with the reason. Browsing reads metadata only. |
 | S16 | **Numbers come from code, not the model.** Tables in chat (biggest folders, folder contents, suggestions) are built by Linis from its own measurements; the model may comment but never draws numbers it didn't get from a tool. Requests to tick a named file go straight to the safety checks. Folder/file summaries read metadata and, only for allowed files, a short peek (never secrets, programming or protected files, cloud-only files, system or AppData files). |
-| S17 | **Apps are removed only by their own uninstaller, after the human's y.** Linis reads the registry and measures folders read-only; it never deletes app files or AppData itself. Programming tools, Windows components, drivers and shared runtimes are never offered. The chat can't uninstall. Sandbox mode never starts a real uninstaller. |
+| S17 | **Apps are removed only by their own uninstaller, after the human's choice.** Linis never deletes program files itself. Leftover app folders (AppData Local/Roaming/LocalLow, ProgramData) may be removed only after the app is confirmed uninstalled (or, for cache-only clearing, while it is not running), only the app's own folders (never a publisher's parent folder, a shared Windows folder, a link, a folder another installed app uses, or one containing a code repository), after the human's y, to the Recycle Bin first. The user's own work found inside (Projects, Drafts, Saves…) is shown first and can be kept. Anything too big for the Recycle Bin, and emptying Linis's own items from the bin, happens only after the typed word `delete`. Linis never empties the whole Recycle Bin. Programming tools, Windows components, drivers and shared runtimes are never offered. Sandbox mode never starts a real uninstaller. |
 | S18 | **`linis watch` runs only while its window is open** (no services, startup entries or scheduled tasks). It reports; it never deletes, and only marks with `--mark` (proven items, still needing `clean` + y). |
+| S19 | **The chat never answers with a silent no.** A request either becomes an action the human confirms in the terminal, or gets feedback: what can't be done, why, and what Linis can do instead. A stale offer never runs: anything but an immediate yes cancels it. |
 
 ## 5. Phases
 
