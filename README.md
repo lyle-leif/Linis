@@ -10,6 +10,7 @@ It finds what you can safely remove, explains **why**, and lets you decide. See 
 - **Review first, then confirm.** Nothing is deleted until you tick it, run `linis clean` and answer **y**. Big batches need the file count typed.
 - **Recycle Bin only, with Undo.** `linis undo` restores the last cleanup. Linis never deletes permanently, and it refuses a file that wouldn't fit in the bin.
 - **Re-checked at the last second.** A file that changed after the scan, a file now inside a project, or a duplicate whose kept copy is gone or different is dropped from the batch.
+- **Everything related to programming is protected, anywhere.** Source and config files (`.py`, `.js`, `.html`, `.json`, `.sql`, `.ipynb` ...) and the setup files of developer tools (Python, Node, Git, JDK, VS Code, JetBrains IDEs, databases, Docker ...) can't be marked, moved or deleted. Parts of saved web pages are the exception.
 - **Never touched:** Windows, Program Files, AppData, dotfolders (`.ssh`, `.git` …), secrets (`.env`, keys, password vaults) and cloud-only OneDrive files.
 - **Local only.** Nothing is uploaded.
 

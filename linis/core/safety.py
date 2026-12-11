@@ -28,6 +28,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import classifier
 from .config import Context, canonical, is_within
 
 # --------------------------------------------------------------------------- #
@@ -305,6 +306,11 @@ def check_path(
     # 7. Secrets.
     if is_secret_name(real.name):
         v.blocked.append("looks like a secret (keys, .env, password DB)")
+
+    # 7b. Programming files: source, configs, and developer-tool setup files (never removable).
+    reason = classifier.programming_reason(real.name, real)
+    if reason is not None and not (real.is_dir() if real.exists() else False):
+        v.blocked.append(f"{reason} — Linis protects everything related to programming")
 
     # 8. Existence / type / cloud state.
     try:

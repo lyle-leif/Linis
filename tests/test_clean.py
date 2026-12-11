@@ -40,12 +40,11 @@ def names(items) -> set[str]:
 def test_clean_then_undo_restores_identical_bytes(ctx, scanned, sandbox):
     cleanup.quick(ctx, scanned)
     plan = cleanup.plan_clean(ctx, scanned)
-    assert names(plan.items) == {"DiscordSetup.exe", "python-3.14.3-amd64.exe", "VSCodeUserSetup-x64-1.95.0.exe",
-                                 "big_movie.mp4.crdownload", "project.zip", "Thumbs.db"}
+    assert names(plan.items) == {"DiscordSetup.exe", "big_movie.mp4.crdownload", "project.zip", "Thumbs.db"}
     originals = {i.path: Path(i.path).read_bytes() for i in plan.items}
 
     res = cleanup.execute_clean(ctx, scanned, plan)
-    assert len(res.recycled) == 6 and res.error is None
+    assert len(res.recycled) == 4 and res.error is None
     for p in originals:
         assert not Path(p).exists()
     left = cleanup.list_marks(scanned)  # ticked marks are consumed; unticked ones stay listed
@@ -53,7 +52,7 @@ def test_clean_then_undo_restores_identical_bytes(ctx, scanned, sandbox):
 
     u = cleanup.undo(ctx, scanned)
     assert u.batch_id == res.batch_id
-    assert len(u.restored) == 6 and not u.failed
+    assert len(u.restored) == 4 and not u.failed
     for p, data in originals.items():
         assert Path(p).read_bytes() == data
     hist = cleanup.history(scanned)

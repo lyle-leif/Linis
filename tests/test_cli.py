@@ -68,7 +68,7 @@ def test_quick_review_mark_keep_flow(sandbox):
     run(sandbox, "scan")
     r = run(sandbox, "quick")  # not a TTY -> prints the list instead of the checklist
     assert r.exit_code == 0, r.output
-    assert "pre-ticked 6" in r.output and "Nothing is deleted yet" in r.output
+    assert "pre-ticked 4" in r.output and "Nothing is deleted yet" in r.output
     import sqlite3
 
     conn = sqlite3.connect(sandbox / ".linis" / "linis.db")
@@ -77,7 +77,7 @@ def test_quick_review_mark_keep_flow(sandbox):
     assert r.exit_code == 1 and "refused" in r.output and "secret" in r.output
     thumbs = conn.execute("SELECT id FROM files WHERE name = 'Thumbs.db'").fetchone()[0]
     r = run(sandbox, "review", "--uncheck", str(thumbs))
-    assert "5 file(s) ticked" in r.output
+    assert "3 file(s) ticked" in r.output
     r = run(sandbox, "keep", "--pattern", "*.exe")
     assert r.exit_code == 0
     r = run(sandbox, "review", "--list")
@@ -95,11 +95,11 @@ def test_clean_undo_history_cli(sandbox):
     assert r.exit_code == 1 and "Cancelled" in r.output and (sandbox / "Downloads" / "DiscordSetup.exe").exists()
     r = run(sandbox, "clean", input="y\n")
     assert r.exit_code == 0, r.output
-    assert "Moved 6 file(s)" in r.output and not (sandbox / "Downloads" / "DiscordSetup.exe").exists()
+    assert "Moved 4 file(s)" in r.output and not (sandbox / "Downloads" / "DiscordSetup.exe").exists()
     r = run(sandbox, "history")
     assert "linis undo 1" in r.output
     r = run(sandbox, "undo")
-    assert r.exit_code == 0 and "6 restored" in r.output and (sandbox / "Downloads" / "DiscordSetup.exe").exists()
+    assert r.exit_code == 0 and "4 restored" in r.output and (sandbox / "Downloads" / "DiscordSetup.exe").exists()
     assert "restored" in run(sandbox, "history").output
 
 
@@ -114,8 +114,8 @@ def test_big_batch_needs_typed_count(sandbox):
     r = run(sandbox, "clean", input="y\n")  # 'y' is not the count
     assert r.exit_code == 1 and "Cancelled" in r.output
     assert (sandbox / "Downloads" / "DiscordSetup.exe").exists()
-    r = run(sandbox, "clean", input="6\n")
-    assert r.exit_code == 0 and "Moved 6" in r.output
+    r = run(sandbox, "clean", input="4\n")
+    assert r.exit_code == 0 and "Moved 4" in r.output
     run(sandbox, "undo")
 
 
@@ -129,4 +129,4 @@ def test_review_list_shows_ticked_boxes(sandbox):
     run(sandbox, "scan")
     run(sandbox, "quick", "--no-review")
     r = run(sandbox, "review", "--list")
-    assert r.output.count("[x]") == 6 and r.output.count("[ ]") == 1
+    assert r.output.count("[x]") == 4 and r.output.count("[ ]") == 1

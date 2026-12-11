@@ -139,8 +139,7 @@ def test_quick_ticks_high_lists_medium_skips_personal(ctx, scanned):
     res = cleanup.quick(ctx, scanned)
     marks = {m["name"]: m for m in cleanup.list_marks(scanned)}
     ticked = {n for n, m in marks.items() if m["checked"]}
-    assert {"DiscordSetup.exe", "python-3.14.3-amd64.exe", "VSCodeUserSetup-x64-1.95.0.exe",
-            "big_movie.mp4.crdownload", "project.zip", "Thumbs.db"} == ticked
+    assert {"DiscordSetup.exe", "big_movie.mp4.crdownload", "project.zip", "Thumbs.db"} == ticked
     assert marks["ZetaToolSetup.exe"]["checked"] == 0          # medium -> listed, unticked
     # Personal files never pre-selected (duplicate photos / pdf are images/documents)
     assert "photo.jpg" not in marks and "photo (1).jpg" not in marks and "report.pdf" not in marks

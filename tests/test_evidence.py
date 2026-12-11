@@ -25,7 +25,7 @@ def suggested(ctx, conn):
 def test_expected_high_confidence(suggested):
     high = {n for n, s in suggested.items() if s["confidence"] == "high"}
     assert {
-        "DiscordSetup.exe", "python-3.14.3-amd64.exe", "VSCodeUserSetup-x64-1.95.0.exe",
+        "DiscordSetup.exe",
         "big_movie.mp4.crdownload", "project.zip", "Thumbs.db", "photo.jpg", "photo (1).jpg", "report.pdf",
     } <= high
 
@@ -262,3 +262,8 @@ def test_exe_inside_extracted_folder_is_a_program_not_installer(ctx, sandbox):
     sub = sandbox / "Downloads" / "tool_1.2_windows"
     assert classifier.label("pmtiles.exe", sub / "pmtiles.exe", ctx) == "program"
     assert classifier.label("pmtiles.exe", sandbox / "Downloads" / "pmtiles.exe", ctx) == "installer"
+
+
+def test_developer_tool_installers_are_never_suggested(suggested):
+    for n in ("python-3.14.3-amd64.exe", "VSCodeUserSetup-x64-1.95.0.exe"):
+        assert n not in suggested  # installed dev tools: protected, so not even suggested

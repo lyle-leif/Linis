@@ -243,3 +243,58 @@ def test_move_destination_rules(ctx, sandbox):
     ):
         with pytest.raises(ProtectedPathError):
             assert_safe_destination(bad, ctx)
+
+
+# --------------------------------------------------------------------------- #
+# Programming files are protected everywhere (not only inside projects)
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("name", [
+    "script.py", "SCRIPT (1).PY", "app.js", "index.html", "style.css", "data.json", "query.sql", "run.ps1",
+    "build.gradle", "Dockerfile", "package.json", "notebook.ipynb", "diagram.puml", "tool.vsix", "lib.whl",
+    "python-3.14.3-amd64.exe", "jdk-26_windows-x64_bin.exe", "VSCodeUserSetup-x64-1.114.0.exe",
+    "node-v24.21.0-x64.msi", "Git-2.55.0.4-64-bit.exe", "GitHubDesktopSetup-x64.exe",
+    "postgresql-18.6-4-windows-x64.exe", "pycharm-2025.3.3.exe", "msys2-x86_64-20260322.exe",
+    "sublime_text_build_4200_x64_setup.exe", "Antigravity-x64.exe", "T3-Code-0.1.11-x64.exe", "OpenJDK21U-jdk_x64_windows_hotspot_21.0.12.1_1.msi",
+])
+def test_programming_files_are_hard_blocked(sandbox, ctx, name):
+    f = sandbox / "Downloads" / name
+    f.write_bytes(b"x")
+    v = safety.check_path(f, ctx)
+    assert not v.ok and any("programming" in b or "developer tool" in b for b in v.blocked)
+    with pytest.raises(safety.ProtectedPathError):
+        safety.assert_deletable(f, ctx)
+
+
+@pytest.mark.parametrize("name", ["DiscordSetup.exe", "ChromeSetup.exe", "photo (1).jpg", "report.pdf", "Thumbs.db",
+                                  "FigmaSetup.exe", "SteamSetup.exe", "big.mp4.crdownload"])
+def test_non_programming_files_are_not_blocked_by_this_rule(sandbox, ctx, name):
+    f = sandbox / "Downloads" / name
+    f.write_bytes(b"x")
+    v = safety.check_path(f, ctx)
+    assert not any("programming" in b or "developer tool" in b for b in v.blocked)
+
+
+def test_saved_webpage_scripts_are_not_treated_as_your_code(sandbox, ctx):
+    page = sandbox / "Downloads" / "news_files"
+    page.mkdir()
+    (sandbox / "Downloads" / "news.html").write_text("<html>")
+    f = page / "widget.js"
+    f.write_bytes(b"x")
+    assert not any("programming" in b for b in safety.check_path(f, ctx).blocked)
+
+
+def test_programming_files_cannot_be_marked_cleaned_or_moved(sandbox, ctx, conn):
+    from linis.core import cleanup, scanner
+
+    (sandbox / "Downloads" / "helper.py").write_text("print(1)")
+    (sandbox / "Downloads" / "python-3.12.0-amd64.exe").write_bytes(b"MZ")
+    scanner.scan(ctx, conn)
+    ids = [r["id"] for r in conn.execute("SELECT id FROM files WHERE name IN ('helper.py', 'python-3.12.0-amd64.exe')")]
+    assert len(ids) == 2
+    res = cleanup.mark(ctx, conn, ids)
+    assert not res.marked and len(res.refused) == 2
+    dest = sandbox / "Downloads" / "keep"
+    dest.mkdir()
+    for i in ids:
+        with pytest.raises(safety.ProtectedPathError):
+            cleanup.move(ctx, conn, i, dest)

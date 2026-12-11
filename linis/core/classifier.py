@@ -103,3 +103,55 @@ def saved_webpage(path: str | Path) -> Path | None:
                 return page
         folder = webpage_folder(folder)  # nested _files folders
     return None
+
+
+# --------------------------------------------------------------------------- #
+# Programming files: never removable by Linis (hard block in safety.check_path)
+# --------------------------------------------------------------------------- #
+PROGRAMMING_EXT = CODE | {
+    ".mjs", ".cjs", ".gradle", ".cmake", ".sln", ".csproj", ".vcxproj", ".fsproj", ".puml", ".proto",
+    ".graphql", ".r", ".jl", ".scala", ".ex", ".exs", ".hs", ".pl", ".asm", ".s", ".cc", ".cxx", ".hh",
+    ".vb", ".fs", ".m", ".mm", ".tf", ".ipynb", ".vsix", ".whl", ".jar", ".gem", ".nupkg", ".lock",
+    ".cfg", ".ini", ".conf", ".xml", ".gitignore", ".editorconfig", ".dockerfile", ".ejs", ".pug", ".sass",
+    ".less", ".wasm", ".sqlite", ".sqlite3", ".db3", ".bak", ".tsv",
+}
+PROGRAMMING_NAMES = {
+    "dockerfile", "makefile", "cmakelists.txt", "package.json", "package-lock.json", "yarn.lock",
+    "pnpm-lock.yaml", "requirements.txt", "pyproject.toml", "poetry.lock", "gemfile", "procfile",
+    "tsconfig.json", "composer.json", "cargo.toml", "cargo.lock", "go.mod", "go.sum",
+}
+# Developer tools: their setup files / downloads (SDKs, IDEs, runtimes, databases, CLIs).
+_DEV_TOOLS = (
+    r"python|py|node|nodejs|npm|yarn|pnpm|bun|deno|git|github|gh|gitlab|jdk|openjdk|java|jre|kotlin|gradle|"
+    r"maven|scala|dotnet|dotnet-sdk|netframework|vscode|visualstudio|vs_community|vs_enterprise|vs_buildtools|"
+    r"pycharm|intellij|idea|webstorm|clion|goland|rider|rubymine|phpstorm|datagrip|androidstudio|android|"
+    r"flutter|dart|xcode|eclipse|netbeans|sublime_text|sublimetext|notepad\+\+|npp|atom|cursor|zed|vim|neovim|"
+    r"docker|podman|kubectl|minikube|helm|terraform|ansible|vagrant|virtualbox|vmware|wsl|ubuntu|postgresql|"
+    r"postgres|mysql|mariadb|mongodb|mongosh|redis|sqlite|dbeaver|pgadmin|heidisql|tableplus|xampp|wamp|laragon|"
+    r"mamp|msys2|mingw|cygwin|cmake|ninja|llvm|clang|gcc|rustup|rust|cargo|golang|go1|ruby|rubyinstaller|php|"
+    r"perl|lua|julia|rstudio|r-\d|anaconda|miniconda|conda|jupyter|arduino|platformio|esptool|stm32cube|"
+    r"keil|mplab|postman|insomnia|ngrok|fiddler|wireshark|filezilla|putty|winscp|openssh|ollama|lmstudio|"
+    r"cuda|cudnn|nvidia[_-]?sdk|vulkan|unity|unityhub|unreal|godot|powershell|pwsh|windowsterminal|antigravity|"
+    r"windsurf|t3-code|t3code|copilot|aider"
+)
+# Names run together ("VSCodeUserSetup", "GitHubDesktopSetup"): match these at the START of the name.
+_DEV_PREFIX_RE = re.compile(
+    r"^(vscode|visualstudio|vs_community|vs_buildtools|github|gitlab|pycharm|intellij|webstorm|clion|goland|"
+    r"androidstudio|android-studio|postgresql|mongodb|dotnet|openjdk|nodejs|docker|sublimetext|notepadplusplus|"
+    r"platformio|arduino|anaconda|miniconda|rustup|unityhub|postman|powershell|cmake)", re.I)
+_DEV_TOOL_RE = re.compile(r"(?<![a-z0-9])(" + _DEV_TOOLS + r")(?![a-z])", re.I)
+_SETUP_EXT = {".exe", ".msi", ".msix", ".msixbundle", ".appx", ".appxbundle", ".zip", ".7z", ".tar", ".gz",
+              ".tgz", ".xz", ".dmg", ".pkg", ".deb", ".rpm", ".iso", ".vsix", ".whl", ".jar"}
+
+
+def programming_reason(name: str, path: str | Path = "") -> str | None:
+    """Why this file counts as a programming file (or None). Pure name check: nothing is opened."""
+    lower = name.lower()
+    ext = os.path.splitext(lower)[1]
+    if path and webpage_folder(path) is not None:
+        return None  # parts of a saved web page are not your code
+    if lower in PROGRAMMING_NAMES or ext in PROGRAMMING_EXT:
+        return "programming file (source code, config or project data)"
+    if ext in _SETUP_EXT and (_DEV_PREFIX_RE.match(lower) or _DEV_TOOL_RE.search(lower.replace("_", "-") if "sublime" not in lower else lower)):
+        return "developer tool or SDK (editor, runtime, compiler, database, CLI ...)"
+    return None
