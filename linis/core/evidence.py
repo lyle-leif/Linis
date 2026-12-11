@@ -156,7 +156,12 @@ def refresh(ctx: Context, conn: sqlite3.Connection, *, now: float | None = None)
         lower = name.lower()
 
         # 2. Junk.
-        if ext in classifier.PARTIAL:
+        if ext == ".download" and classifier.webpage_folder(f["path"]) is not None:
+            # "Save page as" stores scripts as *.js.download. If the page still exists the
+            # file is skipped in step 7; if the page is gone, it's an orphaned leftover.
+            add(f, "medium", "webpage",
+                f"Leftover from a saved web page — {classifier.webpage_folder(f['path']).name} has no .html page next to it")
+        elif ext in classifier.PARTIAL:
             what = "Temporary file" if ext in (".tmp", ".temp") else "Unfinished download"
             add(f, "high", "partial", f"{what} — it can't be opened as-is")
         elif lower == "thumbs.db":
@@ -212,7 +217,8 @@ def refresh(ctx: Context, conn: sqlite3.Connection, *, now: float | None = None)
     for h, group in groups.items():
         if len(group) < 2:
             continue
-        group.sort(key=lambda f: (classifier.folder_rank(f["path"], ctx), f["ctime_ns"], len(f["name"]), f["path"].lower()))
+        group.sort(key=lambda f: (classifier.folder_rank(f["path"], ctx), not f["ext"], f["ctime_ns"],
+                                  len(f["name"]), f["path"].lower()))
         keeper = group[0]
         keeper_rel = _short(keeper["path"], ctx)
         for f in group[1:]:
@@ -222,10 +228,16 @@ def refresh(ctx: Context, conn: sqlite3.Connection, *, now: float | None = None)
     # 7. Filter: kept by you, or not safe to *suggest*.
     keeps = conn.execute("SELECT * FROM keeps").fetchall()
     out: list[Suggestion] = []
+    page_cache: dict[str, bool] = {}
     for fid, s in cands.items():
         f = files[fid]
         if keeps and is_kept(f, keeps):
             continue
+        parent = str(Path(f["path"]).parent)
+        if parent not in page_cache:
+            page_cache[parent] = classifier.saved_webpage(f["path"]) is not None
+        if page_cache[parent]:
+            continue  # part of a saved web page: removing it breaks the page
         v = safety.check_path(f["path"], ctx, roots=roots, recent_days=settings["recent_days"])
         if not v.suggestable:
             continue

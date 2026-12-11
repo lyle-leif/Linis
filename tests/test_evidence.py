@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from linis.core import classifier, evidence, installed_apps, scanner, summarize
+from linis.devtools.sandbox import set_times
 
 
 @pytest.fixture
@@ -197,3 +198,67 @@ def test_age_text():
     assert summarize.age_text(3600) == "today"
     assert summarize.age_text(86400 * 3) == "3 days old"
     assert summarize.age_text(86400 * 65) == "2 months old"
+
+
+# --------------------------------------------------------------------------- #
+# Real-world false matches found on a real read-only scan (regressions)
+# --------------------------------------------------------------------------- #
+REAL_APPS = ["Git", "GitHub CLI", "NVIDIA NodeJS", "Node.js", "Java(TM) SE Development Kit 25.0.4.1 (64-bit)",
+             "NVIDIA GPX Common OSS binaries (POCO, OpenSSL, libprotobuf)", "Microsoft Visual Studio Code (User)",
+             "Microsoft Visual Studio Installer", "Entity Framework 6.5.0 Tools  for Visual Studio 2022",
+             "Opera GX Stable 141.0.6089.71", "Brave", "MSYS2", "PixelSee", "Sublime Text"]
+
+
+@pytest.mark.parametrize(
+    "filename,app",
+    [
+        ("jdk-26_windows-x64_bin.exe", None),  # only JDK 25 installed -> no match
+        ("jdk-25_windows-x64_bin.exe", "Java(TM) SE Development Kit 25.0.4.1 (64-bit)"),
+        ("OpenJDK21U-jdk_x64_windows_hotspot_21.0.12.1_1.msi", None),  # not "OpenSSL"
+        ("GitHubDesktopSetup-x64.exe", None),  # not Git, not GitHub CLI
+        ("Git-2.55.0.4-64-bit.exe", "Git"),
+        ("node-v24.21.0-x64.msi", "Node.js"),  # not NVIDIA NodeJS
+        ("VisualStudioSetup.exe", "Microsoft Visual Studio Installer"),
+        ("OperaGXSetup.exe", "Opera GX Stable 141.0.6089.71"),
+        ("BraveBrowserSetup-BRV010.exe", "Brave"),
+        ("msys2-x86_64-20260322.exe", "MSYS2"),
+        ("PixelSee_id2310906id.exe", "PixelSee"),
+        ("sublime_text_build_4200_x64_setup.exe", "Sublime Text"),
+    ],
+)
+def test_real_world_installer_matches(filename, app):
+    m = installed_apps.match_installer(filename, REAL_APPS)
+    assert (m.app if m else None) == app
+
+
+def test_node_installer_without_nodejs_is_not_matched_to_nvidia():
+    assert installed_apps.match_installer("node-v24.21.0-x64.msi", ["NVIDIA NodeJS"]) is None
+
+
+def test_saved_webpage_parts_are_never_suggested(ctx, conn, sandbox):
+    page_dir = sandbox / "Downloads" / "news article_files"
+    page_dir.mkdir()
+    (sandbox / "Downloads" / "news article.html").write_text("<html></html>")
+    (page_dir / "widget.js.download").write_bytes(b"js" * 500)
+    (page_dir / "photo.jpg").write_bytes((sandbox / "Downloads" / "photo.jpg").read_bytes())  # duplicate
+    # same layout WITHOUT the .html page -> the leftover is still junk
+    orphan = sandbox / "Downloads" / "orphan_files"
+    orphan.mkdir()
+    (orphan / "x.js.download").write_bytes(b"other" * 300)
+    for p in (page_dir / "widget.js.download", page_dir / "photo.jpg", orphan / "x.js.download"):
+        old = time.time() - 60 * 86400
+        set_times(p, created=old, modified=old)
+    scanner.scan(ctx, conn)
+    evidence.refresh(ctx, conn)
+    sugg = {s["path"]: s for s in evidence.load(conn, min_confidence="low")}
+    assert not any("news article_files" in p for p in sugg)
+    left = [s for p, s in sugg.items() if p.endswith("x.js.download")]
+    assert len(left) == 1 and left[0]["kind"] == "webpage" and left[0]["confidence"] == "medium"
+
+
+def test_exe_inside_extracted_folder_is_a_program_not_installer(ctx, sandbox):
+    from linis.core import classifier
+
+    sub = sandbox / "Downloads" / "tool_1.2_windows"
+    assert classifier.label("pmtiles.exe", sub / "pmtiles.exe", ctx) == "program"
+    assert classifier.label("pmtiles.exe", sandbox / "Downloads" / "pmtiles.exe", ctx) == "installer"

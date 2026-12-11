@@ -23,7 +23,7 @@ _UNINSTALL = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
 NOISE = {
     "setup", "install", "installer", "installation", "x64", "x86", "amd64", "arm64", "win64", "win32",
     "win", "windows", "64bit", "32bit", "bit", "user", "system", "full", "latest", "release", "stable",
-    "offline", "online", "web", "exe", "msi", "the", "and", "for", "app", "desktop", "portable", "lts",
+    "offline", "online", "web", "exe", "msi", "the", "and", "for", "app", "portable", "lts", "browser", "build",
     "beta", "final", "en", "us", "update", "client", "x", "v",
 }
 # Filename spelling -> words found in the installed app's name.
@@ -42,6 +42,9 @@ ALIASES = {
     "npp": "notepad",
     "jdk": "java",
 }
+# Publisher names that come before the product name in the installed list.
+PUBLISHERS = {"microsoft", "google", "mozilla", "oracle", "adobe", "jetbrains"}
+_BITNESS = {"32", "64", "86"}
 
 
 @dataclass(frozen=True)
@@ -51,30 +54,73 @@ class AppMatch:
 
 
 def _words(text: str) -> list[str]:
-    text = re.sub(r"([a-z])([A-Z])", r"\1 \2", text)  # DiscordSetup -> Discord Setup
+    """Split a file name into words, also at case changes: DiscordSetup -> discord setup."""
+    text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
+    text = re.sub(r"([A-Z])([A-Z][a-z])", r"\1 \2", text)  # OperaGXSetup -> Opera GX Setup
     return [w for w in re.split(r"[^a-z0-9]+", text.lower()) if w]
 
 
-def app_words(app: str) -> set[str]:
-    return set(_words(app))
+def app_words(app: str) -> list[str]:
+    """Words of an installed app's name (no case-change split: 'GitHub CLI' -> github, cli)."""
+    words = [w for w in re.split(r"[^a-z0-9]+", app.lower()) if w]
+    while words and words[0] in PUBLISHERS:
+        words = words[1:]
+    return words
+
+
+def major_version(words: list[str]) -> int | None:
+    """First plausible version number (skips 32/64/86 and date-like numbers)."""
+    for w in words:
+        m = re.fullmatch(r"v?(\d{1,4})", w)
+        if m and m.group(1) not in _BITNESS:
+            return int(m.group(1))
+    return None
+
+
+def _is_name_word(w: str) -> bool:
+    return (w not in NOISE and w[0].isalpha() and not re.search(r"\d{3,}", w)
+            and not re.fullmatch(r"v\d+", w))
 
 
 def key_phrase(filename: str) -> str | None:
-    """The part of an installer's name that says which app it is."""
+    """The part of an installer's name that says which app it is (all leading name words)."""
     stem = os.path.splitext(filename)[0]
     raw = re.sub(r"[^a-z0-9]", "", stem.lower())
     # Long aliases may match as a prefix (VSCodeUserSetup...). Short ones only as a
-    # whole first word — otherwise "obs" would match "obsidian".
+    # whole word — otherwise "obs" would match "obsidian".
     for alias, phrase in ALIASES.items():
         if len(alias) >= 5 and raw.startswith(alias):
             return phrase
-    words = [w for w in _words(stem) if w not in NOISE and not w.isdigit() and not re.fullmatch(r"v?\d+[a-z]?", w)]
-    if not words:
+    words = _words(stem)
+    while words and words[0] in NOISE:
+        words = words[1:]
+    name: list[str] = []
+    for w in words:
+        if not _is_name_word(w):
+            break
+        name.append(w)
+    if not name:
         return None
-    first = words[0]
-    if first in ALIASES:
-        return ALIASES[first]
-    return first if len(first) >= 3 else None
+    if len(name) == 1 and name[0] in ALIASES:
+        return ALIASES[name[0]]
+    phrase = " ".join(name)
+    return phrase if len(phrase.replace(" ", "")) >= 3 else None
+
+
+def _name_match(phrase: str, app: str) -> int | None:
+    """If the app's name starts with the phrase (on word boundaries), return how many
+    extra meaningful words the app name has (lower = closer match). Else None."""
+    target = phrase.replace(" ", "")
+    words = app_words(app)
+    joined = ""
+    for k, w in enumerate(words, 1):
+        joined += w
+        if joined == target:
+            rest = words[k:]
+            return sum(1 for r in rest if r not in NOISE and not r.isdigit() and r not in ("bit", "tm"))
+        if len(joined) >= len(target):
+            return None
+    return None
 
 
 def list_installed(ctx: Context) -> list[str]:
@@ -124,15 +170,24 @@ def download_origin(path: str | Path) -> str | None:
 def match_installer(filename: str, apps: list[str], origin: str | None = None) -> AppMatch | None:
     phrase = key_phrase(filename)
     if phrase:
-        target = phrase.split()
+        file_ver = major_version(_words(os.path.splitext(filename)[0]))
+        best: tuple[int, int, str] | None = None
         for app in apps:
-            words = app_words(app)
-            if all(w in words for w in target):
-                return AppMatch(app, "filename")
+            extra = _name_match(phrase, app)
+            if extra is None:
+                continue
+            app_ver = major_version(app_words(app))
+            if file_ver is not None and app_ver is not None and file_ver != app_ver:
+                continue  # jdk-26 is not "JDK 25"
+            cand = (extra, len(app), app)
+            if best is None or cand < best:
+                best = cand
+        if best:
+            return AppMatch(best[2], "filename")
     if origin:
         host_words = set(re.split(r"[.\-]", origin))
         for app in apps:
-            for w in _words(app):
+            for w in app_words(app):
                 if len(w) >= 5 and w not in NOISE and any(h.startswith(w) for h in host_words):
                     return AppMatch(app, "origin")
     return None

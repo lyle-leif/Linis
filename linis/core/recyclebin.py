@@ -120,14 +120,23 @@ def list_entries(drive: str = "C:") -> list[RecycleEntry]:
     return out
 
 
+VERIFY_TIMEOUT = 3.0  # seconds to wait for the bin's record of a recycled file
+
+
+def _long(path: str | os.PathLike[str]) -> Path:
+    """Absolute path with 8.3 short names (``LYLEDA~1``) expanded, as the bin stores it.
+    Works for paths that no longer exist (the existing part is resolved)."""
+    return Path(os.path.realpath(os.path.abspath(path)))
+
+
 def find_entry(original: str | os.PathLike[str], since: float = 0.0, drive: str | None = None) -> RecycleEntry | None:
     """Newest bin entry for ``original`` deleted at or after ``since`` (still present)."""
-    original = Path(os.path.abspath(original))
+    original = _long(original)
     drive = drive or original.drive
     key = os.path.normcase(str(original))
     matches = [
         e for e in list_entries(drive)
-        if os.path.normcase(str(e.original)) == key
+        if os.path.normcase(str(_long(e.original))) == key
         and e.deleted_at >= since - 2  # FILETIME vs time.time() rounding slack
         and os.path.lexists(e.data_path)
     ]
@@ -143,12 +152,18 @@ def recycle(path: str | os.PathLike[str]) -> RecycleEntry:
     If it can't be found in the bin afterwards, raise — the caller must stop
     the batch, because Windows may have deleted it permanently.
     """
-    path = Path(os.path.abspath(path))
+    path = _long(path)  # the bin records long names: C:\Users\Lyle Daniel, not LYLEDA~1
     before = time.time()
     send2trash(str(path))
     if path.exists():
         raise RecycleError(f"File still exists after recycling: {path}")
+    # Windows sometimes writes the bin's $I record a moment after the move returns
+    # (seen ~1 in 150 recycles, ~0.1 s late). Wait briefly before calling it lost.
     entry = find_entry(path, since=before)
+    deadline = time.monotonic() + VERIFY_TIMEOUT
+    while entry is None and time.monotonic() < deadline:
+        time.sleep(0.05)
+        entry = find_entry(path, since=before)
     if entry is None:
         raise RecycleError(f"File left its folder but was not found in the Recycle Bin: {path}")
     return entry

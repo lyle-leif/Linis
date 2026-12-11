@@ -114,3 +114,49 @@ def test_storage_sense_is_readable():
     s = rb.storage_sense()
     assert isinstance(s.enabled, bool)
     assert s.recycle_days >= 0
+
+
+def test_recycle_with_short_8dot3_path(tmp_path):
+    """A short 8.3 path (LYLEDA~1) must still be found in the bin (it stores long names)."""
+    import ctypes
+    from ctypes import wintypes
+
+    f = tmp_path / "short name test.txt"
+    f.write_text("x")
+    buf = ctypes.create_unicode_buffer(1024)
+    k32 = ctypes.WinDLL("kernel32")
+    k32.GetShortPathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    n = k32.GetShortPathNameW(str(f), buf, 1024)
+    short = buf.value if n else str(f)
+    entry = rb.recycle(short)
+    assert entry is not None
+    assert rb.find_entry(f) is not None  # Linis stores long paths from the scan
+    rb.restore(entry)
+    assert f.read_text() == "x"
+
+
+def test_recycle_waits_for_late_bin_record(tmp_path, monkeypatch):
+    """The bin's record can appear a moment after send2trash returns: not an error."""
+    f = tmp_path / "late.txt"
+    f.write_text("x")
+    real = rb.find_entry
+    calls = {"n": 0}
+
+    def late(*a, **k):
+        calls["n"] += 1
+        return None if calls["n"] < 3 else real(*a, **k)
+
+    monkeypatch.setattr(rb, "find_entry", late)
+    entry = rb.recycle(f)
+    assert entry is not None and calls["n"] >= 3
+    rb.restore(entry)
+
+
+def test_recycle_still_fails_if_never_in_bin(tmp_path, monkeypatch):
+    f = tmp_path / "gone.txt"
+    f.write_text("x")
+    monkeypatch.setattr(rb, "VERIFY_TIMEOUT", 0.2)
+    monkeypatch.setattr(rb, "find_entry", lambda *a, **k: None)
+    with pytest.raises(rb.RecycleError):
+        rb.recycle(f)
+    # (conftest's safety net restores the real bin entry after the test)

@@ -43,7 +43,8 @@ def label(name: str, path: str | Path, ctx: Context) -> str:
         return "installer"
     if ext == ".exe":
         downloads = ctx.folders.get("Downloads")
-        if (downloads is not None and is_within(Path(path), downloads)) or _INSTALLER_HINT.search(name):
+        directly_in_downloads = downloads is not None and os.path.normcase(str(Path(path).parent)) == os.path.normcase(str(downloads))
+        if directly_in_downloads or (_INSTALLER_HINT.search(name) and not saved_webpage(path)):
             return "installer"
         return "program"
     if ext in ARCHIVE:
@@ -75,3 +76,30 @@ def folder_rank(path: str | Path, ctx: Context) -> int:
         if f is not None and is_within(p, f):
             return rank
     return 2
+
+
+_PAGE_EXTS = (".html", ".htm", ".mhtml", ".xhtml")
+
+
+def webpage_folder(path: str | Path) -> Path | None:
+    """The ``Page_files`` folder this file sits in (a "Save page as" resources folder), if any."""
+    for parent in list(Path(path).parents)[:6]:
+        low = parent.name.lower()
+        if any(low.endswith(suf) and len(low) > len(suf) for suf in ("_files", ".files")):
+            return parent
+    return None
+
+
+def saved_webpage(path: str | Path) -> Path | None:
+    """If this file belongs to a page saved with "Save page as" (``Page_files/...`` next to
+    ``Page.html``), return that page. Those files look like junk (``*.js.download``) or
+    duplicates, but deleting them breaks the saved page."""
+    folder = webpage_folder(path)
+    while folder is not None:
+        stem = folder.name[: -len("_files")]
+        for ext in _PAGE_EXTS:
+            page = folder.parent / (stem + ext)
+            if page.is_file():
+                return page
+        folder = webpage_folder(folder)  # nested _files folders
+    return None

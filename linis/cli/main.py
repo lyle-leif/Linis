@@ -14,7 +14,12 @@ from linis.core.config import Context, make_context
 from .ui import console
 
 app = typer.Typer(
-    help="Linis — clean your laptop safely. Protected projects are never deletable.",
+    help=(
+        "[bold]Linis[/] — clean your laptop safely.\n\n"
+        "Typical flow: [bold]linis scan[/] → [bold]linis status[/] → [bold]linis quick[/] → "
+        "[bold]linis clean[/]  (and [bold]linis undo[/] if you change your mind).\n\n"
+        "Projects are never deletable · everything goes to the Recycle Bin · nothing leaves this laptop."
+    ),
     no_args_is_help=True,
     add_completion=False,
     rich_markup_mode="rich",
@@ -53,9 +58,11 @@ def main(
 @app.command()
 def info() -> None:
     """Show where Linis looks and where it keeps its data."""
+    from linis.core import safety
+
     ctx = get_ctx()
     conn = db.open_db(ctx)
-    roots = db.get_setting(conn, "roots") or [str(r) for r in ctx.default_roots()]
+    roots = [str(r) for r in safety.scan_roots(ctx, conn)]
     t = Table(show_header=False, box=None, pad_edge=False)
     t.add_column(style="muted")
     t.add_column(style="path")
@@ -86,21 +93,19 @@ def _evidence_hook(ctx, conn, result) -> None:
 
 after_scan_hooks.extend([_guard_hook, _evidence_hook])
 
-app.command()(scan_cmd.scan)
-app.command()(files_cmd.status)
-app.command()(projects_cmd.projects)
-app.command()(files_cmd.files)
-app.command()(files_cmd.dupes)
-app.command()(files_cmd.show)
-app.command()(review_cmd.quick)
-app.command()(review_cmd.mark)
-app.command()(review_cmd.unmark)
-app.command()(review_cmd.keep)
-app.command()(review_cmd.review)
-app.command()(clean_cmd.clean)
-app.command()(clean_cmd.undo)
-app.command()(clean_cmd.history)
-app.command()(clean_cmd.move)
+LOOK, DECIDE, ACT, SETTINGS = "1 · Look (read-only)", "2 · Decide", "3 · Act (Recycle Bin)", "Settings"
+
+for fn in (scan_cmd.scan, files_cmd.status, projects_cmd.projects, files_cmd.files, files_cmd.dupes, files_cmd.show):
+    app.command(rich_help_panel=LOOK)(fn)
+for fn in (review_cmd.quick, review_cmd.review, review_cmd.mark, review_cmd.unmark, review_cmd.keep):
+    app.command(rich_help_panel=DECIDE)(fn)
+for fn in (clean_cmd.clean, clean_cmd.undo, clean_cmd.history, clean_cmd.move):
+    app.command(rich_help_panel=ACT)(fn)
+
+from .config_cmd import config_app  # noqa: E402
+
+app.add_typer(config_app, name="config", rich_help_panel=SETTINGS)
+app.registered_commands[0].rich_help_panel = SETTINGS  # info
 
 
 def run() -> None:
