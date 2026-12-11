@@ -16,9 +16,10 @@ Rules (PRD S15):
 from __future__ import annotations
 
 import os
+import queue
 import sqlite3
+import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -47,21 +48,49 @@ class Entry:
 
 
 class FolderSizer:
-    """Measures folder sizes in the background (on-disk size, links not followed)."""
+    """Measures folder sizes in the background (on-disk size, links not followed).
 
-    def __init__(self) -> None:
-        self._pool = ThreadPoolExecutor(max_workers=4)
-        self._jobs: dict[str, Future] = {}
+    Uses daemon threads, so quitting the browser never waits for a big folder
+    to finish measuring (a ThreadPoolExecutor would block Python's exit).
+    """
+
+    def __init__(self, workers: int = 4) -> None:
+        self._todo: "queue.Queue[str]" = queue.Queue()
+        self._done: dict[str, int] = {}
+        self._asked: set[str] = set()
+        self._closed = threading.Event()
+        for _ in range(workers):
+            threading.Thread(target=self._work, daemon=True).start()
+
+    def _work(self) -> None:
+        while not self._closed.is_set():
+            try:
+                path = self._todo.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if self._closed.is_set():
+                return
+            try:
+                self._done[path] = storage.measure(path)[0]
+            except Exception:
+                self._done[path] = 0
 
     def get(self, path: str) -> int | None:
-        job = self._jobs.get(path)
-        if job is None:
-            self._jobs[path] = self._pool.submit(lambda p=path: storage.measure(p)[0])
-            return None
-        return job.result() if job.done() and not job.exception() else None
+        if path in self._done:
+            return self._done[path]
+        if path not in self._asked and not self._closed.is_set():
+            self._asked.add(path)
+            self._todo.put(path)
+        return None
+
+    def wait(self, path: str, timeout: float = 10) -> int | None:
+        end = time.time() + timeout
+        while path not in self._done and time.time() < end:
+            time.sleep(0.02)
+        return self._done.get(path)
 
     def close(self) -> None:
-        self._pool.shutdown(wait=False, cancel_futures=True)
+        self._closed.set()
 
 
 def _short_reason(blocked: list[str]) -> str:

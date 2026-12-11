@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import builtins
+import time
 
 import pytest
 
@@ -118,7 +119,7 @@ def test_folder_sizes_measured_in_background(ctx, scanned, sandbox):
     try:
         es = browser.list_dir(ctx, scanned, sandbox / "Downloads", sizer)
         assert entry(es, "project").size is None
-        sizer._jobs[str(sandbox / "Downloads" / "project")].result(timeout=10)
+        assert sizer.wait(str(sandbox / "Downloads" / "project")) is not None
         es = browser.list_dir(ctx, scanned, sandbox / "Downloads", sizer)
         assert entry(es, "project").size > 0
     finally:
@@ -182,3 +183,19 @@ def test_browse_cli(sandbox):
     assert r.exit_code == 1 and "No scan yet" in r.output
     r = run(sandbox, "--help")
     assert "browse" in r.output
+
+
+def test_quitting_never_waits_for_folder_sizes(sandbox, tmp_path):
+    """Regression: Python used to wait for background measuring before giving the prompt back."""
+    import subprocess
+    import sys
+
+    code = (
+        "import time, linis.core.storage as st\n"
+        "st.measure = lambda p, **k: (time.sleep(60), (0, 0, {}, 0))[1]\n"
+        "from linis.core.browser import FolderSizer\n"
+        f"s = FolderSizer(); s.get(r'{sandbox}'); time.sleep(0.5); s.close()\n"
+    )
+    t = time.time()
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=30)
+    assert time.time() - t < 15
