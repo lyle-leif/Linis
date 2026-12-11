@@ -35,8 +35,9 @@ linis undo          # changed your mind? restores the last clean
 | Group | Commands |
 |---|---|
 | Look (read-only) | `scan`, `status`, `projects`, `files`, `dupes`, `show <id>`, `explain <id>`, `storage` |
-| Decide | `quick`, `review [--ai]`, `mark <id…>`, `unmark <id…>`, `keep <id…>` / `keep --pattern "*.psd"` |
+| Decide | `browse [folder]`, `quick`, `review [--ai]`, `mark <id…>`, `unmark <id…>`, `keep <id…>` / `keep --pattern "*.psd"` |
 | Act | `clean [--dry-run]`, `undo [batch]`, `history`, `move <id> <folder>` |
+| Assistant | `chat`, `do "<task>"` (free local AI; it can never delete) |
 | Settings | `config folders list/add/remove/reset`, `config rules`, `config set <rule> <value>`, `info` |
 
 Every suggestion has a **confidence** level:
@@ -45,6 +46,22 @@ Every suggestion has a **confidence** level:
 - ●○○ **low:** big and old. Shown only with `linis files --all`.
 
 Personal files (documents, photos, videos), recent files and important-sounding names (resume, thesis, receipt …) are never pre-ticked.
+
+## Browse and pick files yourself
+
+`linis browse` opens a full-screen file browser: folders on the left, the files inside on the right, with size, age and Linis's suggestion (● high, amber ● medium). Move with the arrow keys, **space** ticks a file (or every allowed file in a folder), **/** filters by name, **s** sorts by name/size/age, **v** peeks inside a file (read-only), **e** asks the local AI about it, **r** opens the review list and **c** goes to `linis clean`.
+
+You can look at any folder, but you can only tick files inside your scan folders (Downloads, Desktop, Documents, Pictures, Videos). Projects, programming files, secrets, AppData and system folders show a 🔒 with the reason. Ticks are ordinary marks: `review`, `clean` and `undo` work the same, and `clean` re-checks every file before it goes to the Recycle Bin.
+
+## Chat with the assistant (free, local)
+
+`linis chat` starts a conversation with an assistant that runs on your own laptop through [Ollama](https://ollama.com): no account, no API key, nothing is uploaded, no cost. Ask things like *"what is taking space?"*, *"why can't I delete hello-repo?"* or *"clean my downloads"*. `linis do "clean my downloads"` gives it one job and exits.
+
+The assistant can look things up, scan, tick and untick files, and explain its picks with Linis's evidence. It **argues back**: if you ask it to tick something that looks important (a personal document, a recent file, an important name, no proof it's redundant), it shows the evidence and you have to answer **y** yourself to tick it anyway. Protected files can never be ticked, whatever you or the assistant say.
+
+It **cannot delete**. When it wants to clean, Linis shows you the normal `linis clean` list and waits for *your* y. Undo still works. Slash commands (`/status`, `/scan`, `/quick`, `/browse`, `/review`, `/clean`, `/undo`, `/storage`) work even when the AI is off.
+
+Default model: `qwen2.5:3b` (runs on a 6 GB GPU). For better answers, try `linis config set ollama_model llama3.1:8b` (slower).
 
 ## Where is my disk space going?
 

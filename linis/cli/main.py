@@ -78,7 +78,7 @@ def info() -> None:
 
 from linis.core import evidence, project_guard  # noqa: E402
 
-from . import ai_cmd, clean_cmd, files_cmd, projects_cmd, review_cmd, scan_cmd, storage_cmd  # noqa: E402
+from . import ai_cmd, browse_cmd, chat_cmd, clean_cmd, files_cmd, projects_cmd, review_cmd, scan_cmd, storage_cmd  # noqa: E402
 
 
 def _guard_hook(ctx, conn, result) -> None:
@@ -93,16 +93,19 @@ def _evidence_hook(ctx, conn, result) -> None:
 
 after_scan_hooks.extend([_guard_hook, _evidence_hook])
 
-LOOK, DECIDE, ACT, SETTINGS = "1 · Look (read-only)", "2 · Decide", "3 · Act (Recycle Bin)", "Settings"
+LOOK, DECIDE, ACT, CHAT, SETTINGS = ("1 · Look (read-only)", "2 · Decide", "3 · Act (Recycle Bin)",
+                                     "Assistant (free, local AI)", "Settings")
 
 for fn in (scan_cmd.scan, files_cmd.status, projects_cmd.projects, files_cmd.files, files_cmd.dupes, files_cmd.show,
            ai_cmd.explain):
     app.command(rich_help_panel=LOOK)(fn)
 app.command(name="storage", rich_help_panel=LOOK)(storage_cmd.storage_cmd)
-for fn in (review_cmd.quick, review_cmd.review, review_cmd.mark, review_cmd.unmark, review_cmd.keep):
+for fn in (browse_cmd.browse, review_cmd.quick, review_cmd.review, review_cmd.mark, review_cmd.unmark, review_cmd.keep):
     app.command(rich_help_panel=DECIDE)(fn)
 for fn in (clean_cmd.clean, clean_cmd.undo, clean_cmd.history, clean_cmd.move):
     app.command(rich_help_panel=ACT)(fn)
+for fn in (chat_cmd.chat, chat_cmd.do):
+    app.command(rich_help_panel=CHAT)(fn)
 
 from .config_cmd import config_app  # noqa: E402
 

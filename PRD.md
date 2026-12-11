@@ -50,6 +50,8 @@ A single user: a CS student and developer on Windows 11 with ~18 git repos sprea
 | S11 | **Code folders without git** (containing `package.json`, `pyproject.toml`, `requirements.txt`, `platformio.ini`, `Cargo.toml`, `go.mod`, `*.sln`, `*.csproj`, `pom.xml`, `build.gradle`, `CMakeLists.txt`, `Makefile`) are never auto-suggested; marking a file inside one by hand shows a warning. |
 | S12 | **Programming files are hard-protected anywhere** (not only inside projects): source/config/project-data extensions and the setup files of developer tools (editors, runtimes, compilers, databases, CLIs). They can't be marked, moved, deleted or sent to the AI. Parts of saved web pages are exempt. |
 | S13 | **`linis storage` is read-only.** It reads sizes and dates only (never file contents), never follows links, reports space actually used on disk, and its hints are plain text pointing to Windows' or the app's own tools. Linis never cleans AppData, Windows or Program Files. |
+| S14 | **The assistant can never delete.** It has no tool that cleans, recycles or removes files; it can only *request* a clean, and the terminal (not the model) shows the plan and waits for the human's y. Ticking a file with soft warnings needs the human's own y; hard-protected files can't be ticked at all. Every assistant tool call is logged; file contents of secrets, protected and cloud-only files never reach the model. Local Ollama only. |
+| S15 | **`linis browse` selects only inside the scan folders.** Any folder may be viewed; files outside the scan folders, in projects, programming files, secrets and dotfolders are shown locked with the reason. Browsing reads metadata only. |
 
 ## 5. Phases
 

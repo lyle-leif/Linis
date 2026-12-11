@@ -13,20 +13,16 @@ from __future__ import annotations
 
 import hashlib
 import json
-import socket
 import sqlite3
 import time
-import urllib.error
-import urllib.request
 from dataclasses import dataclass
-from urllib.parse import urlparse
 
-from . import db, summarize
+from . import db, llm, summarize
 from .config import Context
+from .llm import LOCAL_HOSTS, ensure_local  # noqa: F401  (re-exported: config_cmd uses ensure_local)
 
 MAX_INPUT_CHARS = 2000
 VERDICTS = ("keep", "probably safe to delete", "unsure")
-LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 SYSTEM_PROMPT = """You help a person decide whether a file on their Windows laptop is still needed.
 You get facts about ONE file and a short peek at its content between <file> and </file>.
@@ -38,8 +34,8 @@ Answer with JSON only: {"summary": "...", "verdict": "...", "reason": "..."}
 Prefer "keep" for personal work (school, documents, photos, code) and "unsure" when you can't tell."""
 
 
-class AIError(Exception):
-    """Something the user can fix (Ollama not running, model not pulled, bad URL)."""
+# Something the user can fix (Ollama not running, model not pulled, bad URL). Same class as llm.LLMError.
+AIError = llm.LLMError
 
 
 class AIRefused(Exception):
@@ -53,14 +49,6 @@ class AIResult:
     reason: str
     model: str
     cached: bool = False
-
-
-def ensure_local(url: str) -> str:
-    host = (urlparse(url).hostname or "").lower()
-    if host not in LOCAL_HOSTS:
-        raise AIError(f"Refusing to use {url}: Linis only talks to a local Ollama (localhost). "
-                      "Nothing leaves this laptop.")
-    return url.rstrip("/")
 
 
 def build_input(ctx: Context, conn: sqlite3.Connection, row: dict, *, now: float | None = None) -> str:
@@ -96,24 +84,14 @@ def _cache_key(model: str, text: str) -> str:
 
 
 def _call_ollama(url: str, model: str, text: str, timeout: float) -> dict:
-    payload = json.dumps({
-        "model": model, "system": SYSTEM_PROMPT, "prompt": text, "stream": False, "format": "json",
-        "options": {"temperature": 0}, "keep_alive": "10m",
-    }).encode()
-    req = urllib.request.Request(f"{url}/api/generate", data=payload, headers={"Content-Type": "application/json"})
+    raw = llm.generate(url, model, SYSTEM_PROMPT, text, timeout=timeout, format="json")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8", "replace"))
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            raise AIError(f"Model {model} isn't installed. Run: ollama pull {model}") from e
-        raise AIError(f"Ollama answered with HTTP {e.code}.") from e
-    except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError) as e:
-        raise AIError("Ollama isn't running. Start the Ollama app (or run: ollama serve) and try again.") from e
-    try:
-        return json.loads(data.get("response", ""))
+        answer = json.loads(raw)
     except (json.JSONDecodeError, TypeError) as e:
-        raise AIError("The model didn't answer in the expected format. Try again.") from e
+        raise AIError("The model didn't answer in the expected format. Try again.", "bad_answer") from e
+    if not isinstance(answer, dict):
+        raise AIError("The model didn't answer in the expected format. Try again.", "bad_answer")
+    return answer
 
 
 def _clean(answer: dict) -> tuple[str, str, str]:

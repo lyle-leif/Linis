@@ -47,6 +47,7 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "big_batch_files": 200,
     "ollama_model": "qwen2.5:3b",
     "ollama_url": "http://localhost:11434",
+    "agent_max_steps": 6,  # tool-call rounds per question for the chat assistant
 }
 
 
