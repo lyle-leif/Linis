@@ -1,3 +1,3 @@
 """Linis — a local, safety-first cleanup tool for a Windows developer laptop."""
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"

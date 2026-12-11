@@ -110,6 +110,25 @@ Apps in Program Files need the normal Windows admin prompt. Declining it changes
 
 Ask in plain words (English or Tagalog: *"burahin mo capcut"*): *"delete CapCut"*, *"clear Discord cache"*, *"clear temp files"* (opens Windows' Storage Sense), *"scan"*, *"clean"*, *"undo"*, *"empty CapCut leftovers"*. Anything that changes something waits for your answer in the terminal. If Linis can't do something ("move my photos to D:"), it says why and offers what it can do; say *"why"* for the reason, *"yes"* to accept the offer.
 
+## Screenshot Analyzer
+
+```powershell
+.\.venv\Scripts\python -m pip install -e ".[screens]"
+ollama pull qwen2.5vl:3b      # free local vision model (~3.2 GB); optional, text-only without it
+linis screens                 # analyze new screenshots, then a summary by tag
+```
+
+Linis reads each screenshot's text with Windows' own **offline** text recognition and asks a **local** vision model what it shows. Each screenshot gets a short caption and tags: chat, receipt, school, code, meme, document… Nothing is uploaded. It's also in the desktop app (**Screenshots** page) and the chat ("analyze my screenshots", "find my GCash screenshot").
+
+It only **suggests**:
+- blank screenshots;
+- near-copies: same picture and same text, and the newest copy stays;
+- memes, games or social posts older than 30 days.
+
+**Receipts, school work, IDs, code, errors, documents and anything personal are never suggested.** Like all personal files, screenshots are never ticked automatically: you tick them yourself, then the normal Clean → Recycle Bin → Undo flow applies. Screenshots from the last 14 days are analyzed but not suggested yet.
+
+The text read from your screenshots can be private. It stays in Linis's local database, is never shown in lists, and `linis screens forget` erases it.
+
 ## Watch your Downloads
 
 `linis watch` keeps an eye on Downloads **only while that window is open** (no startup entries, nothing runs in the background after you close it). When a download finishes it tells you if it can go: an installer for an app you already have, an exact duplicate, a zip you already extracted, a download stuck half-way, or "you just installed X, its installer can go". It never deletes; `--mark` ticks the proven ones for `linis review` / `linis clean`. `--once` checks once and exits. Ctrl+C stops it.

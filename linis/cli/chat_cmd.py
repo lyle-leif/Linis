@@ -24,7 +24,9 @@ Anything else is sent to the assistant. Examples:
   [silver]what is taking space?[/]   [silver]which apps take the most space?[/]   [silver]why can't I delete hello-repo?[/]
 Ask it to do things (it asks you first):
   [silver]delete CapCut[/]   [silver]clear Discord cache[/]   [silver]clear temp files[/]   [silver]scan[/]   [silver]undo[/]   [silver]empty CapCut leftovers[/]
-  [silver]force remove CapCut[/] (only when its own uninstaller failed)"""
+  [silver]force remove CapCut[/] (only when its own uninstaller failed)
+Screenshots:
+  [silver]analyze my screenshots[/]   [silver]which screenshots can I delete?[/]   [silver]find my gcash screenshot[/]"""
 
 
 def _yes(question: str) -> bool:
@@ -159,6 +161,20 @@ def _do_action(agent, pa) -> None:
             from .clean_cmd import clean
 
             clean(dry_run=False)            # shows the list and asks y/N itself
+        elif kind == "screens_analyze":
+            if _yes("Analyze your screenshots now? (read-only, on this laptop; Ctrl+C stops)"):
+                from .screens_cmd import analyze_flow
+
+                analyze_flow(ctx, conn)
+            else:
+                console.print("[muted]Cancelled. Nothing changed.[/]")
+        elif kind == "screens_browse":
+            from pathlib import Path
+
+            from .browse_cmd import browse
+
+            console.print(f"[silver]{escape(pa.summary or 'Opening linis browse…')}[/]")
+            browse(path=Path(pa.target) if pa.target else None)   # you tick; nothing is deleted here
         elif kind == "undo":
             from linis.core import cleanup
 

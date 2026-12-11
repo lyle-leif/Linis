@@ -872,7 +872,9 @@ class Agent:
         mem.offer = res.offer
         if res.reason:
             mem.last_reason, mem.last_reason_turn = res.reason, self.turn
-        return self._code_reply(user_text, res.text)
+        reply = self._code_reply(user_text, res.text)
+        reply.tables = list(res.tables or [])        # code-built tables (S16), e.g. screenshot suggestions
+        return reply
 
     def ask(self, user_text: str, on_token: Callable[[str], None] | None = None) -> AgentReply:
         self.turn += 1

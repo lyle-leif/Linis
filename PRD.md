@@ -58,6 +58,7 @@ A single user: a CS student and developer on Windows 11 with ~18 git repos sprea
 | S19 | **The chat never answers with a silent no.** A request either becomes an action the human confirms in the terminal, or gets feedback: what can't be done, why, and what Linis can do instead. A stale offer never runs: anything but an immediate yes cancels it. |
 | S20 | **The desktop app is presentation only.** The page never sends a path to delete. It sends app names, modes, file ids and the typed word. `linis.gui.api` re-runs every check the CLI runs: protected apps, still installed, running programs, Recycle Bin capacity, typed `delete` for anything permanent, and an allow-list for what it may open. |
 | S21 | **What Force remove can never touch**, whatever the user types: Windows components, drivers and shared runtimes; a drive root; anything under `C:\Windows`; `Program Files`, `ProgramData`, the user profile, AppData or a known user folder itself; any folder containing a code repository; links/junctions; Linis itself. The page and the job file are never trusted: `force_remove.path_block` runs again in the elevated helper. |
+| S22 | **Screenshot analysis is read-only and local; it can only suggest.** OCR is Windows' offline engine and the vision model runs on localhost (`llm.ensure_local`). Receipts, school, IDs, code, errors, documents and anything the model calls personal are never suggested. "Code" and "error" come from the text, never from the model alone. A near-duplicate needs the same picture **and** the same text; the newest copy stays. Screenshots are personal files: never auto-ticked. The OCR text is never shown in lists, and `linis screens forget` erases it. |
 
 ## 5. Phases
 
@@ -65,7 +66,7 @@ A single user: a CS student and developer on Windows 11 with ~18 git repos sprea
 |---|---|---|
 | **1 — v0.1** | Scanner, Project Guard, Classifier, trust layer, facts summaries, review/clean/undo — the usable cleaner | **CLI** (`linis …`) |
 | **1 — v0.2** | AI summaries via local Ollama (`explain`, `review --ai`) | CLI |
-| 2 | Screenshot Analyzer: OCR + local vision captions + tags (code, chat, receipt, school, meme) | CLI + GUI |
+| **2 — v0.9** | Screenshot Analyzer: Windows offline OCR + local vision captions (qwen2.5vl:3b via Ollama) + tags (code, chat, receipt, school, meme…); suggests blank, near-duplicate and old meme screenshots | CLI (`linis screens`) + GUI + chat |
 | 3 | Downloads Watcher (watchdog) with toast notifications | Background service |
 | 4 | App Manager (installed apps, size, last used, open the app's uninstaller) + richer stats | GUI |
 | **v0.7** | Desktop GUI, black theme: pywebview (Edge WebView2) + vanilla HTML/CSS/JS on the same Python core. No server or port: the page calls `linis.gui.api.Api` directly. Tauri was dropped because it would need a Rust toolchain, a sidecar and a local HTTP bridge for no safety gain. | GUI (`linis gui`) |

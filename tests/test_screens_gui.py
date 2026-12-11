@@ -1,0 +1,232 @@
+"""Desktop app bridge for the Screenshot Analyzer. Fake pictures, fake OCR, fake vision model."""
+
+from __future__ import annotations
+
+import json
+import os
+import random
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from linis.core import cleanup
+from linis.devtools.sandbox import set_times
+from linis.gui.api import Api
+
+PIL = pytest.importorskip("PIL")
+from PIL import Image, ImageDraw  # noqa: E402
+
+SECRET = "SECRET-OCR-9931"
+OLD = time.time() - 90 * 86400          # older than recent_days and the 30-day meme rule
+
+# name -> (OCR text, vision answer)
+SHOTS = {
+    "Screenshot blank.png": ("", {"caption": "", "tags": ["blank"], "personal": False}),
+    "Screenshot gcash.png": (f"GCash Ref No 5521 Amount sent PHP 500 {SECRET}",
+                             {"caption": "A GCash payment receipt", "tags": ["receipt"], "personal": True}),
+    "Screenshot quiz.png": ("Quiz 3 Module 2 Science", {"caption": "A school quiz", "tags": ["school"],
+                                                        "personal": False}),
+    "Screenshot meme.png": ("me at 3am lol", {"caption": "A funny cat meme", "tags": ["meme"], "personal": False}),
+    "Screenshot article a.png": ("Ten facts about lighthouses and the sea",
+                                 {"caption": "A web article about lighthouses", "tags": ["other"],
+                                  "personal": False}),
+    "Screenshot article b.png": ("Ten facts about lighthouses and the sea",
+                                 {"caption": "A web article about lighthouses", "tags": ["other"],
+                                  "personal": False}),
+    "Screenshot chat.png": ("see you later", {"caption": "A private chat", "tags": ["chat"], "personal": True}),
+}
+
+
+def _picture(path: Path, seed: int, *, blank: bool = False, tweak: bool = False) -> None:
+    im = Image.new("RGB", (320, 200), "white")
+    if not blank:
+        rnd = random.Random(seed)
+        d = ImageDraw.Draw(im)
+        for _ in range(14):
+            x, y = rnd.randrange(300), rnd.randrange(180)
+            d.rectangle([x, y, x + rnd.randrange(20, 120), y + rnd.randrange(10, 60)],
+                        fill=(rnd.randrange(256), rnd.randrange(256), rnd.randrange(256)))
+    if tweak:                                   # different bytes, same picture
+        im.putpixel((0, 0), (250, 250, 250))
+    im.save(path, "PNG")
+    set_times(path, created=OLD, modified=OLD)
+
+
+@pytest.fixture
+def shots(ctx) -> Path:
+    folder = Path(ctx.folders["Screenshots"])
+    folder.mkdir(parents=True, exist_ok=True)
+    for f in folder.iterdir():                  # the sandbox's own fake (not a real PNG) is not needed
+        if f.is_file():
+            f.unlink()
+    for n, name in enumerate(SHOTS):
+        _picture(folder / name, 7 if "article" in name else n, blank="blank" in name, tweak=name.endswith("b.png"))
+    # the newer copy of the near-duplicate pair stays
+    set_times(folder / "Screenshot article b.png", created=OLD, modified=OLD + 3600)
+    return folder
+
+
+def fake_ocr(path: str) -> str:
+    return SHOTS[os.path.basename(path)][0]
+
+
+def fake_describe(path: str, text: str, model: str) -> dict:
+    return dict(SHOTS[os.path.basename(path)][1])
+
+
+def _make(ctx, **extra) -> Api:
+    kw = {"ocr_fn": fake_ocr, "describe_fn": fake_describe, "model": "fake-vl"}
+    kw.update(extra)
+    return Api(ctx, opener=lambda t: None, screens_kwargs=kw)
+
+
+@pytest.fixture
+def api(ctx, shots):
+    a = _make(ctx)
+    yield a
+    _teardown(a, ctx)
+
+
+def _teardown(a: Api, ctx) -> None:
+    a.screens_cancel()
+    if a._sc_thread is not None:
+        a._sc_thread.join(10)
+    for b in a._run(lambda: [dict(r) for r in a.conn.execute("SELECT id FROM batches")])["result"]:
+        a._run(lambda b=b: cleanup.undo(ctx, a.conn, b["id"]))
+    a.close()
+
+
+def _wait(api: Api, timeout: float = 30.0) -> dict:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        p = api.screens_progress()
+        if not p["running"]:
+            return p
+        time.sleep(0.05)
+    raise AssertionError("analysis did not finish in time")
+
+
+def _analyze(api: Api) -> dict:
+    assert "error" not in api.scan()
+    r = api.screens_start()
+    assert r == {"started": True, "text_only": False}
+    p = _wait(api)
+    assert p["done"] and not p["error"] and not p["cancelled"], p
+    return p
+
+
+def test_start_poll_status(api):
+    p = _analyze(api)
+    assert p["n"] == len(SHOTS) and p["i"] == len(SHOTS)
+    assert p["current_name"] in SHOTS and "Analyzed 7" in p["message"]
+    assert p["result"]["analyzed"] == len(SHOTS) and p["result"]["vision_model"] == "fake-vl"
+    st = api.screens_status()
+    assert st["total"] == len(SHOTS) and st["analyzed"] == len(SHOTS) and st["pending"] == 0
+    assert st["vision_model"] == "fake-vl" and st["running"] is False
+    assert st["by_tag"]["receipt"] == 1 and st["by_tag"]["school"] == 1 and st["by_tag"]["blank"] == 1
+    assert st["kept"] >= 3                       # receipt, school, private chat
+    assert st["suggested"] >= 3 and st["suggested_bytes"] > 0
+    o = api.overview()["screens"]
+    assert o == {"analyzed": len(SHOTS), "total": len(SHOTS), "suggested": st["suggested"],
+                 "suggested_bytes": st["suggested_bytes"]}
+
+
+def test_list_by_tag_query_and_privacy(api):
+    _analyze(api)
+    all_ = api.screens_list()
+    assert all_["count"] == len(SHOTS)
+    blob = json.dumps(all_)
+    assert SECRET not in blob and "GCash Ref No" not in blob and "ocr" not in blob   # OCR text never listed
+    by = {i["name"]: i for i in all_["items"]}
+    for i in all_["items"]:
+        assert i["thumb"] and i["thumb"].startswith("file:///") and Path(i["folder"]).is_dir()
+
+    # kept ones have no suggestion, so the page shows no tick box
+    for name in ("Screenshot gcash.png", "Screenshot quiz.png", "Screenshot chat.png"):
+        assert by[name]["kept_reason"] and by[name]["suggestion"] is None
+    assert by["Screenshot blank.png"]["suggestion"]["confidence"] == "medium"
+    assert by["Screenshot meme.png"]["suggestion"]["confidence"] == "low"
+    dup = by["Screenshot article a.png"]["suggestion"]
+    assert dup["confidence"] == "medium" and dup["keeper_name"] == "Screenshot article b.png"
+    assert by["Screenshot article b.png"]["suggestion"] is None
+
+    assert [i["name"] for i in api.screens_list("receipt")["items"]] == ["Screenshot gcash.png"]
+    assert {i["name"] for i in api.screens_list("kept")["items"]} >= {"Screenshot gcash.png", "Screenshot quiz.png"}
+    sug = {i["name"] for i in api.screens_list("suggested")["items"]}
+    assert sug == {"Screenshot blank.png", "Screenshot meme.png", "Screenshot article a.png"}
+    # the search reads the stored text server-side, but only names come back
+    hit = api.screens_list(None, "5521 gcash")
+    assert [i["name"] for i in hit["items"]] == ["Screenshot gcash.png"] and SECRET not in json.dumps(hit)
+    assert [i["name"] for i in api.screens_list(None, "lighthouses")["items"]] == \
+        ["Screenshot article b.png", "Screenshot article a.png"]
+    assert api.screens_list("meme", "lighthouses")["items"] == []
+    assert "error" in api.screens_list("nope")
+
+
+def test_mark_suggested_blank_then_clean_preview(api):
+    _analyze(api)
+    by = {i["name"]: i for i in api.screens_list()["items"]}
+    blank = by["Screenshot blank.png"]
+    assert not blank["marked"]
+    api.quick()                                     # "Tick all proven" never ticks screenshots
+    assert not any(i["marked"] for i in api.screens_list()["items"])
+    others = api._run(lambda: [r[0] for r in api.conn.execute("SELECT file_id FROM marks")])["result"]
+    api.unmark(others)                              # the sandbox's own proven files: not part of this test
+    r = api.mark([blank["id"]])
+    assert r["marked"] == [blank["id"]] and not r["refused"]
+    after = {i["name"]: i for i in api.screens_list("suggested")["items"]}
+    assert after["Screenshot blank.png"]["marked"] and after["Screenshot blank.png"]["checked"]
+    prev = api.clean_preview()
+    assert [i["id"] for i in prev["items"] if i["reason"] is None] == [blank["id"]]
+    assert api.unmark([blank["id"]])["ok"]
+    assert api.clean_preview()["items"] == []
+
+
+def test_second_start_refused_and_cancel(ctx, shots):
+    gate = threading.Event()
+
+    def slow_ocr(path: str) -> str:
+        gate.wait(10)
+        return fake_ocr(path)
+
+    a = _make(ctx, ocr_fn=slow_ocr)
+    try:
+        assert "error" not in a.scan()
+        assert a.screens_start()["started"]
+        end = time.monotonic() + 10
+        while a.screens_progress()["i"] < 1 and time.monotonic() < end:
+            time.sleep(0.02)
+        p = a.screens_progress()
+        assert p["running"] and p["i"] == 1 and p["n"] == len(SHOTS)
+        assert "already" in a.screens_start()["error"]
+        assert "error" in a.scan()                   # no scan while the analysis runs
+        assert "error" in a.screens_forget("forget")  # nor forget
+        assert a.screens_cancel() == {"ok": True, "running": True}
+        gate.set()
+        p = _wait(a)
+        assert p["cancelled"] and p["done"] and "Stopped early" in p["message"]
+        assert a.screens_status()["analyzed"] == 1
+        assert a.screens_cancel() == {"ok": True, "running": False}
+        assert a.screens_start(True) == {"started": True, "text_only": True}   # a new run is allowed again
+        p = _wait(a)
+        assert not p["cancelled"] and p["result"]["vision_model"] is None
+    finally:
+        gate.set()
+        _teardown(a, ctx)
+
+
+def test_forget_needs_the_typed_word(api, ctx):
+    _analyze(api)
+    thumbs = Path(ctx.data_dir) / "thumbs"
+    api.screens_list()
+    assert thumbs.is_dir() and any(thumbs.iterdir())
+    for word in ("", "delete", "yes", None):
+        assert "error" in api.screens_forget(word)
+    assert api.screens_status()["analyzed"] == len(SHOTS)
+    assert api.screens_forget(" Forget ") == {"forgotten": len(SHOTS)}
+    st = api.screens_status()
+    assert st["analyzed"] == 0 and st["suggested"] == 0 and not thumbs.exists()
+    assert api.screens_list()["items"] == []
+    assert all(p.exists() for p in Path(ctx.folders["Screenshots"]).iterdir())   # pictures untouched

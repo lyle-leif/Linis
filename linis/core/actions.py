@@ -25,7 +25,7 @@ from .config import Context
 @dataclass
 class Pending:
     kind: str            # "remove_app" | "clear_cache" | "force_remove" | "open" | "scan" | "quick" | "clean" | "undo"
-    #                      | "empty_leftovers"
+    #                      | "empty_leftovers" | "screens_analyze" | "screens_browse" (target = folder to browse)
     app: str | None = None       # exact installed app name (remove_app, clear_cache, force_remove, empty_leftovers)
     target: str | None = None    # for "open": a URI (ms-settings:storagesense, ms-settings:appsfeatures) or folder path
     summary: str = ""            # one line repeated before acting, e.g. "Removing CapCut…"
@@ -48,6 +48,7 @@ class ActionResult:
     pending: Pending | None = None     # set now: the terminal asks the user and acts
     offer: Pending | None = None       # set only if the user answers "yes" next
     reason: str = ""                   # why (answers a follow-up "why?")
+    tables: list = field(default_factory=list)   # intents.Table rows computed by code (never by the model)
 
 
 # --------------------------------------------------------------------------- #
@@ -479,6 +480,225 @@ def _leftovers(rep: apps.AppsReport | None, o: Obj) -> ActionResult | None:
 
 
 # --------------------------------------------------------------------------- #
+# Screenshots (Screenshot Analyzer, screens.py). Never a mass delete; OCR text is never shown here.
+# --------------------------------------------------------------------------- #
+SHOT_RE = re.compile(r"\bscreen[- ]?shots?\b")
+SHOT_ANALYZE_RE = re.compile(r"\b(analy[sz]e|analy[sz]ing|check|scan|suriin|surii?n|tingnan|look (?:at|through|over)|"
+                             r"go (?:through|over)|read|tag|describe|process)\b")
+SHOT_FIND_RE = re.compile(r"\b(find|search|look(?:ing)? for|where(?:'s| is| are)?|hanapin|locate|show me|open|saan)\b|"
+                          r"\bscreen[- ]?shots? (?:with|of|about|showing|that (?:says|shows|has|have)|containing|"
+                          r"saying|na may|ng)\b")
+SHOT_CLEANABLE_RE = re.compile(
+    r"\b(which|what|any)\b.*\b(delete|remove|clean|trash|get rid|erase|safe|useless|unneeded|need)\b|"
+    r"\bscreen[- ]?shots? (?:to|i can|that i can|i could|i should|safe to|ok to) (?:clean|delete|remove|trash)\b|"
+    r"\b(can|should) i (?:delete|remove|clean|trash|get rid of)\b|"
+    r"\b(useless|unneeded|unnecessary|junk|duplicate|blank) screen[- ]?shots?\b")
+SHOT_COUNT_RE = re.compile(r"\b(how many|status|summary|analy[sz]ed)\b")
+_SHOT_STOP = {"find", "search", "look", "looking", "for", "where", "where's", "is", "are", "my", "the", "a", "an",
+              "screenshot", "screenshots", "screen", "shot", "shots", "with", "of", "about", "showing", "that", "says",
+              "say", "shows", "show", "has", "have", "containing", "saying", "from", "me", "i", "took", "it", "please",
+              "can", "you", "hanapin", "ko", "yung", "ang", "mo", "ng", "na", "may", "locate", "open", "saan", "which",
+              "one", "there", "any", "in", "on", "word", "words", "text", "pls", "plz", "linis", "hey", "hi", "some",
+              "all", "to", "po", "pakita", "where’s"}
+
+
+def screen_suggestions(conn: sqlite3.Connection) -> list[dict]:
+    """Screenshot suggestions (kind 'screenshot'): file_id, name, path, size, mtime, confidence, why, keeper_id."""
+    import json
+
+    rank = {"high": 3, "medium": 2, "low": 1}
+    out = []
+    for r in conn.execute("""SELECT s.file_id, s.confidence, s.reasons, s.keeper_id, f.name, f.path, f.size, f.mtime_ns
+                             FROM suggestions s JOIN files f ON f.id = s.file_id WHERE s.kind = 'screenshot'"""):
+        reasons = json.loads(r["reasons"] or "[]")
+        out.append({"file_id": r["file_id"], "name": r["name"], "path": r["path"], "size": r["size"],
+                    "mtime": r["mtime_ns"] / 1e9, "confidence": r["confidence"],
+                    "why": reasons[0] if reasons else "", "keeper_id": r["keeper_id"]})
+    out.sort(key=lambda s: (-rank.get(s["confidence"], 0), -s["size"], s["name"].lower()))
+    return out
+
+
+SCREENS_ANALYZE = Pending("screens_analyze", summary="Analyzing your screenshots (read-only, on this laptop)…")
+_SHOT_WHY = ("Screenshots are personal files: many hold receipts, school work, IDs, chats or error messages you may "
+             "still need. Linis reads them on this laptop and only suggests blank ones, near-duplicates (the newest "
+             "copy stays) and old memes/games/social posts. It never ticks them for you; you tick them yourself and "
+             "they go to the Recycle Bin, so undo works.")
+
+
+def _shots_browse(ctx: Context, sugs: list[dict]) -> Pending:
+    folder = ctx.folders.get("Screenshots")
+    if folder is None or not os.path.isdir(folder):
+        folder = os.path.dirname(sugs[0]["path"]) if sugs else ctx.home
+    return Pending("screens_browse", target=str(folder),
+                   summary=f"Opening linis browse in {folder} so you can tick the ones you want…")
+
+
+def _shots_table(sugs: list[dict]) -> intents.Table:
+    return intents.Table("Screenshots Linis suggests (nothing is ticked for you)", ["Size", "Name", "Why", "Confidence"],
+                         [[_size(s["size"]), s["name"], s["why"], s["confidence"]] for s in sugs[:30]])
+
+
+def _shots_state(ctx: Context, conn: sqlite3.Connection) -> tuple[int, list]:
+    from . import screens
+
+    return len(screens.candidates(ctx, conn)), screens.listing(conn)
+
+
+def _shots_not_ready(total: int, analyzed: int) -> ActionResult | None:
+    """Nothing to work with yet: offer a scan or the analyzer (never a silent no)."""
+    if total == 0:
+        text = ("I can't find any screenshots in Linis's last scan, so there's nothing to look at yet. What I can do "
+                "instead: scan your folders (say 'yes' and I'll do it), then \"analyze my screenshots\".")
+        return ActionResult("screens_none", text, offer=Pending("scan", summary="Scanning your folders…"),
+                            reason="Linis only knows the files its last scan found, and that scan had no screenshots.")
+    if analyzed == 0:
+        text = (f"I haven't looked at your {total} screenshot(s) yet, so I can't tell which are safe to remove or "
+                "what's in them. What I can do instead: analyze them now (read-only, on this laptop; say 'yes' "
+                "and I'll do it).")
+        return ActionResult("screens_not_analyzed", text, offer=SCREENS_ANALYZE,
+                            reason="Linis needs to read each screenshot first (its text and a local AI caption) "
+                                   "before it can suggest or find any.")
+    return None
+
+
+def _shots_suggest(ctx: Context, conn: sqlite3.Connection, *, asked_delete: bool = False) -> ActionResult:
+    from . import db
+
+    total, rows = _shots_state(ctx, conn)
+    intro = ("I won't delete all your screenshots: they're personal files, and many hold things you may still need "
+             "(receipts, school work, IDs, error messages). Linis only suggests the safe ones: blank, "
+             "near-duplicates and old memes/games/social posts. ") if asked_delete else ""
+    early = _shots_not_ready(total, len(rows))
+    if early is not None:
+        early.text = intro + early.text
+        early.name = "screens_delete_feedback" if asked_delete else early.name
+        return early
+    sugs = screen_suggestions(conn)
+    pending_n = max(0, total - len(rows))
+    more = (f" {pending_n} screenshot(s) aren't analyzed yet (new, or they couldn't be read; say \"analyze my screenshots\")." if pending_n else "")
+    name = "screens_delete_feedback" if asked_delete else "screens_suggest"
+    if sugs:
+        text = (intro + f"Linis suggests {len(sugs)} screenshot(s) ({_size(sum(s['size'] for s in sugs))}). "
+                "Nothing is ticked for you: tick them with linis browse or in the app, then clean. They go to the "
+                "Recycle Bin and undo works. Say 'yes' and I'll open linis browse in your Screenshots folder." + more)
+        return ActionResult(name, text, offer=_shots_browse(ctx, sugs), reason=_SHOT_WHY, tables=[_shots_table(sugs)])
+    kept = sum(1 for s in rows if s.kept_reason)
+    recent_days = int(db.get_setting(conn, "recent_days") or 14)
+    held = _shots_held_recent(ctx, conn, rows, recent_days)
+    if held:
+        text = (intro + f"None yet: {held} screenshot(s) would be suggested, but they're newer than {recent_days} "
+                f"days, and Linis waits {recent_days} days before suggesting any file so you still have time to use "
+                "it. Ask me again later, or tick one yourself in linis browse (it goes to the Recycle Bin).")
+    else:
+        text = (intro + f"Linis has no screenshot to suggest right now: of {len(rows)} analyzed, {kept} look "
+                "important or personal (receipts, school, IDs, code, errors, documents), and the rest aren't blank, "
+                "near-duplicates or old memes. What I can do instead: find one (\"find my gcash screenshot\"), or "
+                "you can tick any yourself in linis browse (it goes to the Recycle Bin).")
+    text += more
+    offer = SCREENS_ANALYZE if pending_n else None
+    return ActionResult(name, text, offer=offer, reason=_SHOT_WHY)
+
+
+def _shots_held_recent(ctx: Context, conn: sqlite3.Connection, rows: list, recent_days: int) -> int:
+    """How many screenshots would be suggested but are held back only because they're recent."""
+    import time
+
+    from . import evidence
+
+    now = time.time()
+    recent = [s.file_id for s in rows if not s.kept_reason and now - s.mtime < recent_days * 86400]
+    if not recent:
+        return 0
+    try:
+        _, held = evidence.refresh_detailed(ctx, conn, allow_recent=recent)
+    except Exception:  # noqa: BLE001 - a counting problem must not break the chat
+        return 0
+    return sum(1 for s in held if s.kind == "screenshot")
+
+
+def _shots_find(ctx: Context, conn: sqlite3.Connection, low: str, memory: intents.Memory | None) -> ActionResult:
+    from . import screens
+
+    words = [w for w in re.findall(r"[\w₱]+", low) if w not in _SHOT_STOP and len(w) > 1]
+    total, rows = _shots_state(ctx, conn)
+    early = _shots_not_ready(total, len(rows))
+    if early is not None:
+        return early
+    if not words:
+        return _shots_status(ctx, conn)
+    q = " ".join(words)
+    hits = screens.search(conn, q)
+    if not hits:
+        pending_n = max(0, total - len(rows))
+        text = (f"I can't find a screenshot with \"{q}\" among the {len(rows)} I've analyzed. What I can do "
+                "instead: try other words (\"find screenshot with <word>\")"
+                + (f", or analyze the {pending_n} new one(s) first (say 'yes' and I'll do it)." if pending_n
+                   else ", or open linis browse to look through them yourself."))
+        return ActionResult("screens_find", text, offer=SCREENS_ANALYZE if pending_n else None,
+                            reason="Linis searches the text it read from each screenshot, its caption and its tags; "
+                                   "all the words must match.")
+    import time
+
+    rows_out = [[time.strftime("%Y-%m-%d", time.localtime(s.mtime)), s.name, ", ".join(s.tags), s.caption or "—"]
+                for s in hits]
+    if memory is not None:
+        memory.last_files = [s.file_id for s in hits]
+    text = (f"Found {len(hits)} screenshot(s) with \"{q}\". See one with  linis screens show <name>  (add --text "
+            "to see what it says).")
+    return ActionResult("screens_find", text, reason="Linis matched your words against the text it read from each "
+                                                      "screenshot, its caption and its tags (all on this laptop).",
+                        tables=[intents.Table(f"Screenshots matching \"{q}\"", ["Date", "Name", "Tags", "Caption"],
+                                              rows_out)])
+
+
+def _shots_status(ctx: Context, conn: sqlite3.Connection) -> ActionResult:
+    total, rows = _shots_state(ctx, conn)
+    early = _shots_not_ready(total, len(rows))
+    if early is not None:
+        return early
+    sugs = screen_suggestions(conn)
+    pending_n = max(0, total - len(rows))
+    text = (f"You have {total} screenshot(s): {len(rows)} analyzed, {sum(1 for s in rows if s.kept_reason)} kept "
+            f"(important or personal), {len(sugs)} suggested ({_size(sum(s['size'] for s in sugs))}). "
+            "Ask \"which screenshots can I delete?\" or \"find my gcash screenshot\"."
+            + (f" {pending_n} aren't analyzed yet (new, or they couldn't be read; say 'yes' and I'll analyze them)." if pending_n else ""))
+    return ActionResult("screens_status", text, offer=SCREENS_ANALYZE if pending_n else None, reason=_SHOT_WHY)
+
+
+def screenshots_route(ctx: Context, conn: sqlite3.Connection, text: str, p: Parsed,
+                      memory: intents.Memory | None = None) -> ActionResult | None:
+    """Chat about screenshots. None = not about screenshots (or a named file: the normal routes handle it)."""
+    low = _norm_text(text)
+    if not SHOT_RE.search(low) or _EXT.search(low):
+        return None
+    if p.verb is not None and p.negated:
+        return ActionResult("ack_keep", "OK, I won't touch your screenshots. Nothing changed.",
+                            reason="You asked me not to, so I left them alone.")
+    if p.verb in IMPOSSIBLE_VERBS and p.imperative:
+        return None                                   # "move my screenshots": the usual can't-do feedback
+    if p.imperative and p.verb in (REMOVE_VERBS | CACHE_VERBS):
+        return _shots_suggest(ctx, conn, asked_delete=True)
+    if SHOT_CLEANABLE_RE.search(low):
+        return _shots_suggest(ctx, conn)
+    if SHOT_FIND_RE.search(low):
+        return _shots_find(ctx, conn, low, memory)
+    if SHOT_ANALYZE_RE.search(low):
+        total, _ = _shots_state(ctx, conn)
+        if total == 0:
+            return _shots_not_ready(0, 0)
+        return ActionResult("screens_analyze", "I'll read your screenshots on this laptop: their text (Windows' "
+                                               "offline text recognition) and a short caption from the local AI. "
+                                               "Nothing is changed or deleted, and nothing leaves this laptop. "
+                                               "You'll confirm with y first.",
+                            pending=SCREENS_ANALYZE,
+                            reason="Reading each screenshot lets Linis find them by their words and suggest only "
+                                   "the safe ones to remove; it only reads the files.")
+    if SHOT_COUNT_RE.search(low):
+        return _shots_status(ctx, conn)
+    return None
+
+
+# --------------------------------------------------------------------------- #
 # The router
 # --------------------------------------------------------------------------- #
 def route(ctx: Context, conn: sqlite3.Connection, text: str, memory: intents.Memory | None = None
@@ -495,6 +715,9 @@ def route(ctx: Context, conn: sqlite3.Connection, text: str, memory: intents.Mem
             break
         rest = rest[m.end():]
     rest = rest.strip()
+    shots = screenshots_route(ctx, conn, text, p, memory)
+    if shots is not None:
+        return shots
     if not p.negated:
         short = _short_commands(rest.rstrip("?"))
         if short is not None:

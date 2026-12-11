@@ -94,6 +94,15 @@ FALLBACK_MODEL = "qwen2.5:3b"
 _installed_cache: dict[str, list[str]] = {}
 
 
+def unload(url: str, model: str, timeout: float = 30.0) -> None:
+    """Ask Ollama to unload a model now (keep_alive 0); the next call loads it fresh."""
+    url = ensure_local(url)
+    try:
+        _read_json(_open(url, "/api/generate", model, {"model": model, "keep_alive": 0}, timeout))
+    except LLMError:
+        pass
+
+
 def installed_models(url: str, timeout: float = 3.0) -> list[str]:
     """Names of the models Ollama has installed (``/api/tags``); [] if it can't tell."""
     url = ensure_local(url)

@@ -274,8 +274,8 @@
       return;
     }
     if (e.key === 'Escape' && drawer.isOpen()) { e.preventDefault(); drawer.close(); return; }
-    // Ctrl+1..6 switches pages
-    if (e.ctrlKey && !e.altKey && !e.shiftKey && /^[1-6]$/.test(e.key)) {
+    // Ctrl+1..7 switches pages
+    if (e.ctrlKey && !e.altKey && !e.shiftKey && /^[1-7]$/.test(e.key)) {
       e.preventDefault();
       go(PAGE_ORDER[Number(e.key) - 1]);
     }
@@ -366,15 +366,17 @@
     apps: { data: null, q: '', sort: 'total', dir: -1, selected: null },
     clean: { items: null, filters: { high: true, medium: true, low: false } },
     bin: { filter: null },
+    screens: { status: null, list: null, tag: null, q: '', progress: null, watching: false },
     chatBusy: false,
   };
 
-  const PAGE_ORDER = ['overview', 'storage', 'apps', 'clean', 'bin', 'chat'];
+  const PAGE_ORDER = ['overview', 'storage', 'apps', 'clean', 'screens', 'bin', 'chat'];
   const PAGES = {
     overview: { load: loadOverview },
     storage: { load: loadStorage },
     apps: { load: loadApps },
     clean: { load: loadClean },
+    screens: { load: loadScreens },
     bin: { load: loadBin },
     chat: { load: loadChat },
   };
@@ -545,13 +547,30 @@
       pageHead('h-overview', 'Overview', 'A safe look at where your space goes. Nothing is deleted without you.'),
       diskCard,
       h('div', { class: 'grid cols-3' }, canCard, tickCard, binCard),
-      h('div', { style: { marginTop: '16px' } }, scanCard),
+      o.screens ? h('div', { class: 'grid cols-2', style: { marginTop: '16px' } }, scanCard, screensOverviewCard(o.screens))
+        : h('div', { style: { marginTop: '16px' } }, scanCard),
       h('div', { class: 'grid cols-2 section' },
         h('div', { class: 'card' }, h('div', { class: 'row' }, h('h2', { text: 'Biggest apps' }), h('button', { class: 'btn ghost small', type: 'button', onclick: () => go('apps') }, 'All apps')),
           (o.top_apps || []).length ? appsList : h('div', { class: 'empty', text: 'Apps haven\'t been measured yet. Open the Apps page.' })),
         h('div', { class: 'card' }, h('div', { class: 'row' }, h('h2', { text: 'Biggest folders' }), h('button', { class: 'btn ghost small', type: 'button', onclick: () => go('storage') }, 'Storage')),
           (o.top_folders || []).length ? foldersList : h('div', { class: 'empty', text: 'No storage report yet. Open the Storage page.' }))));
     updateScanUI();
+  }
+
+  function screensOverviewCard(s) {
+    const line = s.total
+      ? [h('b', { text: `${Number(s.analyzed || 0).toLocaleString()} analyzed` }),
+        h('span', { class: 'muted', text: ' · ', title: `${Number(s.total).toLocaleString()} screenshots found` }),
+        h('b', { text: `${Number(s.suggested || 0).toLocaleString()} suggested` }),
+        h('span', { class: 'muted', text: ` (${size(s.suggested_bytes || 0)})` })]
+      : [h('span', { class: 'muted', text: 'No screenshots found yet. A scan finds them.' })];
+    return h('div', { class: 'card' },
+      h('div', { class: 'row' },
+        h('div', { style: { minWidth: 0 } },
+          h('div', { class: 'card-title', text: 'Screenshots' }),
+          h('div', {}, line)),
+        h('button', { class: 'btn', type: 'button', onclick: () => go('screens') }, 'Open Screenshots')),
+      h('div', { class: 'scan-state', text: 'Read on this laptop only. Receipts, school and IDs are never suggested.' }));
   }
 
   // ================================================================== STORAGE
@@ -1490,6 +1509,364 @@
     afterClean();
   }
 
+  // ================================================================== SCREENSHOTS
+  /* Linis only suggests here. Receipts, school, IDs and anything personal are never
+   * suggested (Python decides). Ticking uses mark/unmark like the Clean page; cleaning
+   * is the normal Clean -> Recycle Bin -> Undo flow. OCR text never reaches this page. */
+  const TAG_LABEL = {
+    code: 'Code', error: 'Errors', chat: 'Chats', receipt: 'Receipts', school: 'School', id_document: 'IDs',
+    meme: 'Memes', game: 'Games', social: 'Social', shopping: 'Shopping', map: 'Maps', document: 'Documents',
+    blank: 'Blank', other: 'Other',
+  };
+  const TAG_ONE = {
+    code: 'code', error: 'error', chat: 'chat', receipt: 'receipt', school: 'school', id_document: 'ID',
+    meme: 'meme', game: 'game', social: 'social', shopping: 'shopping', map: 'map', document: 'document',
+    blank: 'blank', other: 'other',
+  };
+  const CONF_LABEL = { high: 'Proven', medium: 'Likely', low: 'Maybe' };
+  const PULL_CMD = 'ollama pull qwen2.5vl:3b';
+  const shotIcon = SVG('<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 15l5-4 4 3 3-2 6 4"/><circle cx="15.5" cy="9.5" r="1.5"/>');
+
+  async function loadScreens(params = {}) {
+    const root = $('#page-screens');
+    const S = state.screens;
+    if (!S.status) clear(root, screensHead(), spinnerLine('Loading your screenshots…'));
+    const st = await call('screens_status');
+    if (!st) {
+      if (!S.status) clear(root, screensHead(), h('div', { class: 'empty', text: 'Couldn\'t load the screenshots.' }),
+        h('div', { style: { textAlign: 'center' } }, h('button', { class: 'btn', type: 'button', onclick: () => loadScreens() }, 'Try again')));
+      return;
+    }
+    S.status = st;
+    if (st.running && !scTimer) watchScreens(false);
+    const list = await call('screens_list', S.tag, S.q);
+    if (list) S.list = list;
+    else if (S.tag || S.q) { S.tag = null; S.q = ''; }
+    if (state.page !== 'screens') return;
+    renderScreens(params);
+  }
+
+  function screensHead() {
+    return pageHead('h-screens', 'Screenshots',
+      'Read on this laptop only. Linis only suggests: receipts, school, IDs and anything personal are never suggested.');
+  }
+
+  function renderScreens(params = {}) {
+    const root = $('#page-screens');
+    const S = state.screens;
+    const st = S.status;
+
+    // ---- status card
+    const model = st.vision_model
+      ? h('span', {}, 'Pictures described by ', h('b', { text: st.vision_model }), ' (on this laptop)')
+      : h('span', {}, 'Text only: install a vision model with ', h('code', { text: PULL_CMD }));
+    const statusCard = h('div', { class: 'card shots-status' },
+      h('div', { class: 'row', style: { flexWrap: 'wrap', alignItems: 'flex-start' } },
+        h('div', { style: { minWidth: 0 } },
+          h('div', { class: 'card-title', text: 'Screenshot Analyzer' }),
+          h('div', {}, h('span', { class: 'big', text: `${Number(st.analyzed || 0).toLocaleString()}` }),
+            h('span', { class: 'muted', text: ` of ${plural(Number(st.total || 0), 'screenshot')} analyzed` })),
+          h('div', { class: 'muted small', style: { marginTop: '4px' } }, model),
+          st.ocr === false ? h('div', { class: 'warn small', text: 'Windows text recognition isn\'t available, so text can\'t be read.' }) : null,
+          st.pending ? h('div', { class: 'small', style: { marginTop: '2px' }, text: `${plural(st.pending, 'screenshot')} not analyzed yet.` }) : null),
+        h('div', { class: 'toolbar' },
+          h('button', { class: 'btn primary', type: 'button', 'data-screens-btn': '', onclick: () => startScreens(false) }, 'Analyze new screenshots'),
+          h('button', { class: 'btn', type: 'button', 'data-screens-btn': '', onclick: () => startScreens(true),
+            title: 'Read the text only, without the vision model (faster)' }, 'Text only'),
+          h('button', { class: 'btn ghost', type: 'button', 'data-screens-btn': 'forget', disabled: !st.analyzed, onclick: forgetScreens }, 'Forget analysis…'))),
+      h('div', { class: 'shots-progress', 'data-screens-progress': '', 'aria-live': 'polite' }));
+
+    // ---- filters
+    const byTag = st.by_tag || {};
+    const chip = (key, label, n) => h('button', {
+      class: 'chip' + (key === 'suggested' ? ' medium' : key === 'kept' ? ' high' : ''), type: 'button',
+      'aria-pressed': String((S.tag || null) === key),
+      onclick: () => { S.tag = (S.tag === key || key === null) ? null : key; refreshShotList(); },
+    }, n === undefined ? label : `${label} · ${n}`);
+    const chips = h('div', { class: 'chips', role: 'group', 'aria-label': 'Show screenshots' },
+      chip(null, 'All', st.analyzed || 0),
+      chip('suggested', 'Suggested', st.suggested || 0),
+      chip('kept', 'Kept', st.kept || 0),
+      Object.entries(byTag).map(([t, n]) => chip(t, TAG_LABEL[t] || t, n)));
+
+    const search = h('input', {
+      type: 'search', class: 'search', placeholder: 'Search text and captions', value: S.q,
+      'aria-label': 'Search screenshots by their text or caption', id: 'shots-search',
+    });
+    let deb = null;
+    search.addEventListener('input', () => {
+      clearTimeout(deb);
+      deb = setTimeout(() => { S.q = search.value.trim(); refreshShotList(); }, 320);
+    });
+    search.addEventListener('keydown', e => {
+      if (e.key === 'Enter') { clearTimeout(deb); S.q = search.value.trim(); refreshShotList(); }
+    });
+
+    const count = h('span', { class: 'muted small', id: 'shots-count', 'aria-live': 'polite' });
+    const grid = h('div', { class: 'shots', id: 'shots-grid' });
+    const foot = h('div', { class: 'shots-foot', id: 'shots-foot' });
+
+    clear(root, screensHead(), statusCard,
+      h('div', { class: 'toolbar shots-filters' }, search, count),
+      h('div', { style: { margin: '10px 0 14px' } }, chips),
+      grid, foot);
+    fillShots();
+    updateScreensProgress();
+    if (params.focusSearch) { search.focus(); search.setSelectionRange(search.value.length, search.value.length); }
+  }
+
+  /** Re-fetch only the list (chips / search) and keep the rest of the page. */
+  async function refreshShotList() {
+    const S = state.screens;
+    const focusSearch = document.activeElement && document.activeElement.id === 'shots-search';
+    const r = await call('screens_list', S.tag, S.q);
+    if (!r || state.page !== 'screens') return;
+    S.list = r;
+    renderScreens({ focusSearch });
+  }
+
+  function fillShots() {
+    const S = state.screens;
+    const st = S.status || {};
+    const items = (S.list && S.list.items) || [];
+    const grid = $('#shots-grid');
+    const count = $('#shots-count');
+    if (!grid) return;
+    count.textContent = (S.q || S.tag) ? `${plural(items.length, 'screenshot')} shown` : '';
+    if (!items.length) {
+      let msg;
+      if (S.q) msg = `No screenshot matches “${S.q}”.`;
+      else if (S.tag) msg = 'Nothing here.';
+      else if (!st.total) msg = 'No screenshots found yet. Run a scan so Linis knows where they are (Pictures\\Screenshots).';
+      else msg = `${plural(st.total, 'screenshot')} waiting. Press “Analyze new screenshots” to read them. Nothing is changed.`;
+      clear(grid, h('div', { class: 'empty shots-empty', text: msg }));
+    } else {
+      clear(grid, items.map(shotCard));
+    }
+    updateShotsFoot();
+  }
+
+  function shotThumb(it, cls = '') {
+    return it.thumb
+      ? h('img', { src: it.thumb, alt: it.name, loading: 'lazy', decoding: 'async', class: cls })
+      : h('span', { class: 'shot-ph ' + cls, role: 'img', 'aria-label': it.name, html: shotIcon });
+  }
+
+  function tagPills(tags) {
+    return h('div', { class: 'pills' }, (tags || []).map(t => h('span', { class: 'pill' + (t === 'blank' ? ' dim' : ''), text: TAG_ONE[t] || t })));
+  }
+
+  function shotWhy(it) {
+    if (it.kept_reason) return h('div', { class: 'shot-note kept' }, h('b', { text: 'Kept: ' }), it.kept_reason);
+    const s = it.suggestion;
+    if (!s) return null;
+    return h('div', { class: 'shot-note' },
+      h('span', { class: `badge ${s.confidence}`, text: CONF_LABEL[s.confidence] || s.confidence }), ' ',
+      h('span', { text: (s.reasons || []).join('; ') }));
+  }
+
+  function shotTick(it) {
+    if (!it.suggestion || it.kept_reason) return null;
+    const on = !!(it.marked && it.checked);
+    const box = h('input', { type: 'checkbox', checked: on, 'aria-label': `Tick ${it.name} to clean` });
+    box.addEventListener('click', e => e.stopPropagation());
+    box.addEventListener('change', async () => {
+      box.disabled = true;
+      await tickShot(it, box.checked);
+      box.checked = !!(it.marked && it.checked);
+      box.disabled = false;
+      const card = box.closest('.shot');
+      if (card) card.classList.toggle('ticked', box.checked);
+    });
+    return h('label', { class: 'shot-tick', onclick: e => e.stopPropagation() }, box, h('span', { text: on ? 'Ticked' : 'Tick to clean' }));
+  }
+
+  function shotCard(it) {
+    const on = !!(it.marked && it.checked);
+    const open = () => openShotDetail(it);
+    const card = h('div', { class: 'shot' + (on ? ' ticked' : '') + (it.kept_reason ? ' kept' : it.suggestion ? ' suggested' : ''), 'data-id': it.id },
+      h('button', { class: 'shot-thumb', type: 'button', 'aria-label': `Details for ${it.name}`, onclick: (e) => { e.stopPropagation(); open(); } },
+        shotThumb(it)),
+      h('div', { class: 'shot-body' },
+        h('div', { class: 'shot-name', title: it.name, text: it.name }),
+        h('div', { class: 'shot-meta' }, h('span', { class: 'num', text: size(it.size) }), it.mtime ? h('span', { text: ' · ' + ago(it.mtime), title: dateText(it.mtime) }) : null),
+        it.caption ? h('div', { class: 'shot-cap', text: it.caption }) : null,
+        tagPills(it.tags),
+        shotWhy(it),
+        shotTick(it)));
+    card.addEventListener('click', open);
+    return card;
+  }
+
+  async function tickShot(it, on) {
+    const S = state.screens;
+    const was = !!(it.marked && it.checked);
+    if (on) {
+      if (it.marked && !it.checked) {
+        if (await call('set_checked', it.id, true)) it.checked = true;
+      } else {
+        const r = await call('mark', [it.id]);
+        if (r) {
+          const got = await handleMarkResult(r);
+          if (got.has(it.id)) { it.marked = true; it.checked = true; }
+        }
+      }
+    } else if (await call('unmark', [it.id])) {
+      it.marked = false; it.checked = false;
+    }
+    const now = !!(it.marked && it.checked);
+    if (now !== was && S.list) {
+      const t = S.list.ticked || (S.list.ticked = { count: 0, bytes: 0 });
+      t.count = Math.max(0, t.count + (now ? 1 : -1));
+      t.bytes = Math.max(0, t.bytes + (now ? 1 : -1) * (it.size || 0));
+    }
+    const lab = $(`.shot[data-id="${it.id}"] .shot-tick span`);
+    if (lab) lab.textContent = now ? 'Ticked' : 'Tick to clean';
+    updateShotsFoot();
+    state.clean.items = null;
+    refreshBadges();
+  }
+
+  function updateShotsFoot() {
+    const foot = $('#shots-foot');
+    if (!foot) return;
+    const t = (state.screens.list && state.screens.list.ticked) || { count: 0, bytes: 0 };
+    clear(foot,
+      h('span', {}, h('b', { text: plural(t.count, 'screenshot') }), h('span', { class: 'muted', text: ` ticked${t.count ? ` · ${size(t.bytes)}` : ''}` })),
+      h('button', { class: 'btn small' + (t.count ? ' primary' : ''), type: 'button', onclick: () => go('clean') }, 'Go to Clean →'),
+      h('span', { class: 'muted small', text: 'Nothing moves until you press Clean. Undo brings it back.' }));
+  }
+
+  function openShotDetail(it) {
+    const el = $('#app-drawer');
+    const closeBtn = h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close details', html: ICON.close, onclick: () => drawer.close() });
+    const s = it.suggestion;
+    const body = h('div', { class: 'drawer-body' },
+      h('div', { class: 'shot-big' }, shotThumb(it)),
+      it.kept_reason ? h('div', { class: 'note green', style: { marginBottom: '14px' } }, h('strong', { text: 'Kept. ' }), it.kept_reason + '. Linis never suggests it.')
+        : s ? h('div', { class: 'note amber', style: { marginBottom: '14px' } },
+          h('span', { class: `badge ${s.confidence}`, text: CONF_LABEL[s.confidence] || s.confidence }), ' ',
+          (s.reasons || []).join('; '),
+          s.keeper_name ? h('div', { class: 'small', style: { marginTop: '4px' }, text: `The copy that stays: ${s.keeper_name}` }) : null)
+          : h('div', { class: 'note', style: { marginBottom: '14px' }, text: 'Not suggested. Linis leaves it alone.' }),
+      h('dl', { class: 'kv' },
+        h('dt', { text: 'Caption' }), h('dd', { text: it.caption || '—' }),
+        h('dt', { text: 'Tags' }), h('dd', {}, tagPills(it.tags)),
+        h('dt', { text: 'Size' }), h('dd', { text: size(it.size) }),
+        it.width ? [h('dt', { text: 'Picture' }), h('dd', { text: `${it.width} × ${it.height} px` })] : null,
+        h('dt', { text: 'Taken' }), h('dd', { text: dateText(it.mtime) || '—' }),
+        it.folder ? [h('dt', { text: 'Folder' }), h('dd', { class: 'path', text: it.folder })] : null));
+    const foot = h('div', { class: 'drawer-foot' },
+      it.folder ? h('button', { class: 'btn', type: 'button', onclick: () => call('open_target', it.folder) },
+        h('span', { html: ICON.open, style: { display: 'inline-flex' } }), 'Open folder') : null,
+      h('button', { class: 'btn ghost', type: 'button', onclick: () => drawer.close() }, 'Close'));
+    clear(el, h('div', { class: 'drawer-head' }, h('h2', { id: 'drawer-title', text: it.name }), closeBtn), body, foot);
+    drawer.open();
+    closeBtn.focus();
+  }
+
+  async function startScreens(textOnly) {
+    const r = await call('screens_start', !!textOnly);
+    if (!r) return;
+    state.screens.progress = { running: true, i: 0, n: 0, current_name: '', done: false };
+    watchScreens(true);
+  }
+
+  // ---- progress polling (the analysis runs on its own Python thread)
+  let scTimer = null, scBusy = false;
+  function watchScreens(announce) {
+    state.screens.watching = true;
+    if (announce) toast(state.screens.progress && state.screens.progress.text_only ? 'Reading the text of your screenshots…' : 'Analyzing your screenshots… You can keep using Linis.', 'info', 3500);
+    updateScreensProgress();
+    if (!scTimer) scTimer = setInterval(pollScreens, 700);
+    pollScreens();
+  }
+
+  async function pollScreens() {
+    if (scBusy) return;
+    scBusy = true;
+    const p = await callRaw('screens_progress');
+    scBusy = false;
+    if (!p || p.error) return;
+    state.screens.progress = p;
+    updateScreensProgress();
+    if (p.running) return;
+    clearInterval(scTimer);
+    scTimer = null;
+    if (state.screens.watching) {
+      state.screens.watching = false;
+      if (p.error) toast(String(p.error), 'error');
+      else if (p.message) toast(String(p.message), p.cancelled ? 'warn' : 'ok', 8000);
+    }
+    state.overview = null;
+    state.clean.items = null;
+    refreshBadges();
+    if (state.page === 'screens') loadScreens();
+    else if (state.page === 'overview') loadOverview();
+  }
+
+  function updateScreensProgress() {
+    const p = state.screens.progress;
+    const running = !!(p && p.running);
+    const nav = $('#nav-screens-busy');
+    if (nav) nav.hidden = !running;
+    $$('[data-screens-btn]').forEach(b => { b.disabled = running || (b.dataset.screensBtn === 'forget' && !(state.screens.status || {}).analyzed); });
+    const box = $('[data-screens-progress]');
+    if (!box) return;
+    if (!running) { clear(box); box.hidden = true; return; }
+    box.hidden = false;
+    const pct = p.n ? Math.min(100, (p.i / p.n) * 100) : 0;
+    const label = p.n ? `${p.i} of ${p.n}` + (p.current_name ? ` · ${p.current_name}` : '') : 'Looking for new screenshots…';
+    let bar = $('.progress', box);
+    if (!bar) {
+      bar = h('div', { class: 'progress', role: 'progressbar', 'aria-label': 'Screenshot analysis', 'aria-valuemin': '0', 'aria-valuemax': '100' }, h('span'));
+      clear(box,
+        bar,
+        h('div', { class: 'row' },
+          h('span', { class: 'progress-text', text: '' }),
+          h('button', { class: 'btn small', type: 'button', onclick: cancelScreens }, 'Cancel')));
+    }
+    bar.setAttribute('aria-valuenow', pct.toFixed(0));
+    bar.setAttribute('aria-valuetext', label);
+    bar.classList.toggle('indeterminate', !p.n);
+    $('span', bar).style.width = (p.n ? pct : 100) + '%';
+    $('.progress-text', box).textContent = label;
+  }
+
+  async function cancelScreens() {
+    const r = await call('screens_cancel');
+    if (r && r.running) toast('Stopping after the current screenshot…', 'info', 3000);
+  }
+
+  function forgetScreens() {
+    const m = openModal({ title: 'Forget the analysis?' });
+    let btns;
+    const input = h('input', { type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: 'forget', 'aria-label': 'Type forget to confirm' });
+    const ok = () => input.value.trim().toLowerCase() === 'forget';
+    input.addEventListener('input', () => { btns[1].disabled = !ok(); });
+    const doIt = async () => {
+      if (!ok()) return;
+      m.setBusy(true);
+      const r = await call('screens_forget', 'forget');
+      m.setBusy(false);
+      m.close();
+      if (r) toast(`Forgot the analysis of ${plural(r.forgotten || 0, 'screenshot')}. Your screenshots themselves are untouched.`, 'ok');
+      state.screens.status = null; state.screens.tag = null; state.screens.q = '';
+      state.overview = null; state.clean.items = null;
+      refreshBadges();
+      if (state.page === 'screens') loadScreens();
+    };
+    input.addEventListener('keydown', e => { if (e.key === 'Enter') doIt(); });
+    m.set(
+      h('p', { text: 'Linis erases what it stored about your screenshots: the text it read, the captions, the tags and the small previews.' }),
+      h('div', { class: 'note' }, 'Your screenshots stay exactly where they are. Nothing is moved or deleted. You can analyze them again later.'),
+      h('label', { class: 'typed' }, h('span', {}, 'Type ', h('b', { text: 'forget' }), ' to confirm'), input));
+    btns = m.buttons([
+      { label: 'Cancel', onClick: () => m.close() },
+      { label: 'Forget analysis', kind: 'danger', disabled: true, onClick: doIt },
+    ]);
+  }
+
   // ================================================================== RECYCLE BIN
   async function loadBin(params = {}) {
     if ('filter' in params) state.bin.filter = params.filter || null;
@@ -1617,6 +1994,7 @@
   const ACTION_LABEL = {
     remove_app: 'Open removal wizard…', clear_cache: 'Clear cache…', force_remove: 'Review force remove…', open: 'Open…', scan: 'Scan…', quick: 'Tick proven files…',
     clean: 'Review and clean…', undo: 'Undo…', empty_leftovers: 'Go to Recycle Bin',
+    screens_analyze: 'Analyze screenshots…', screens_browse: 'Show suggested screenshots',
   };
 
   function actionCard(pa) {
@@ -1661,6 +2039,15 @@
         break;
       case 'empty_leftovers':
         go('bin', { filter: pa.app || null });
+        break;
+      case 'screens_analyze': {
+        const ok = await confirmDialog({ title: 'Analyze your screenshots?', message: (pa.summary ? pa.summary + ' ' : '') + 'Linis only reads them, on this laptop. It can take a few minutes.', ok: 'Analyze' });
+        if (ok) { go('screens'); startScreens(false); }
+        break;
+      }
+      case 'screens_browse':
+        state.screens.tag = 'suggested';
+        go('screens');
         break;
       default:
         toast(`Linis doesn't know how to do “${pa.kind}” from here.`, 'warn');

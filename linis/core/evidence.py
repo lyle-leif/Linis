@@ -241,6 +241,35 @@ def refresh_detailed(
             add(f, "high", "duplicate", f"Exact copy of {keeper_rel} (that copy stays)",
                 keeper=keeper["id"], summary=f"Same as {keeper_rel} (kept)")
 
+    # 6b. Screenshots the Screenshot Analyzer looked at (screens.py). Receipts, school, IDs, code,
+    #     errors, documents and anything personal are never suggested (S22).
+    from . import screens as _screens
+
+    shots = {fid: d for fid, d in _screens.screen_rows(conn).items() if fid in files}
+    usable = {fid: d for fid, d in shots.items() if not _screens.keep_reason(d["tags"], bool(d["personal"]))}
+    by_dims: dict[tuple, list[int]] = defaultdict(list)
+    for fid, d in shots.items():
+        by_dims[(d["width"], d["height"])].append(fid)
+    for fid, d in usable.items():
+        f = files[fid]
+        cap = f' · "{d["caption"]}"' if d.get("caption") else ""
+        summary = f"Screenshot · {', '.join(d['tags'][:2])}{cap}"
+        if d["blank"] and not (d["ocr_text"] or "").strip():
+            add(f, "medium", "screenshot", "Blank or nearly blank screenshot", summary=summary)
+        # near-duplicate: same picture AND same text; the newest (then largest) copy stays
+        group = [g for g in by_dims[(d["width"], d["height"])] if g != fid and _screens.near_duplicate(d, shots[g])]
+        if group:
+            members = sorted(group + [fid], key=lambda i: (-files[i]["mtime_ns"], -files[i]["size"], i))
+            keeper = members[0]
+            if keeper != fid and fid in usable:
+                add(f, "medium", "screenshot",
+                    f"Almost the same as {_short(files[keeper]['path'], ctx)} (that one stays)",
+                    keeper=keeper, summary=summary)
+        if d["tags"] and set(d["tags"]) <= _screens.LOW_TAGS and age_days(f) >= 30:
+            add(f, "low", "screenshot",
+                f"{' / '.join(t.capitalize() for t in d['tags'])} screenshot, {int(age_days(f))} days old",
+                summary=summary)
+
     # 7. Filter: kept by you, or not safe to *suggest*.
     keeps = conn.execute("SELECT * FROM keeps").fetchall()
     out: list[Suggestion] = []

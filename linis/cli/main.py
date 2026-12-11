@@ -115,6 +115,10 @@ from .apps_cmd import apps_app  # noqa: E402
 
 app.add_typer(apps_app, name="apps", rich_help_panel=LOOK)
 
+from .screens_cmd import screens_app  # noqa: E402
+
+app.add_typer(screens_app, name="screens", rich_help_panel=LOOK)
+
 from .watch_cmd import watch  # noqa: E402
 
 app.command(rich_help_panel=LOOK)(watch)

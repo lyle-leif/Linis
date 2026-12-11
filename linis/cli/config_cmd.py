@@ -25,6 +25,7 @@ RULES = {
     "big_batch_files": "Batches with at least this many files need the count typed to confirm",
     "big_batch_bytes": "Batches at least this big (bytes) need the count typed to confirm",
     "ollama_model": "Local Ollama model for linis explain / review --ai",
+    "vision_model": "Local vision model for linis screens (auto, a model name, or off = text only)",
     "ollama_url": "Ollama address — must be on this laptop (localhost)",
     "agent_max_steps": "Most tool steps the chat assistant may take for one question",
 }

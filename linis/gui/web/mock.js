@@ -47,6 +47,123 @@
     { id: 35, label: 'CapCut leftovers', started_at: now() - 7200, items: 3, bytes: 812 * MB },
   ];
 
+  // ---------------------------------------------------------------- screenshots (all made up)
+  const DAY = 86400;
+  const SHOTS_DIR = H + '\\OneDrive\\Pictures\\Screenshots';
+  const svg = (inner, bg = '#f4f4f4') => 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="256" height="160" viewBox="0 0 256 160"><rect width="256" height="160" fill="${bg}"/>${inner}</svg>`);
+  const lines = (x, y, n, w, c = '#c8c8c8', gap = 12) => Array.from({ length: n }, (_, k) =>
+    `<rect x="${x}" y="${y + k * gap}" width="${w - (k % 3) * 18}" height="5" rx="2" fill="${c}"/>`).join('');
+  const ART = {
+    receipt: () => svg(`<rect x="70" y="10" width="116" height="140" rx="6" fill="#fff"/><rect x="70" y="10" width="116" height="30" rx="6" fill="#1a73e8"/><circle cx="128" cy="62" r="10" fill="#34a853"/>${lines(82, 84, 5, 92)}`, '#e8eef8'),
+    school: () => svg(`<rect x="20" y="12" width="216" height="136" rx="4" fill="#fff"/><rect x="20" y="12" width="216" height="22" fill="#1e8e3e"/>${lines(34, 46, 7, 170, '#bdbdbd', 13)}`, '#eaeaea'),
+    id_document: () => svg(`<rect x="28" y="24" width="200" height="112" rx="10" fill="#dfe9f7" stroke="#8aa4c8"/><rect x="42" y="44" width="52" height="64" rx="4" fill="#9fb3cf"/>${lines(106, 50, 5, 104, '#8aa4c8')}`, '#cfd8e3'),
+    code: () => svg(`${lines(16, 18, 10, 150, '#569cd6', 13)}${lines(60, 24, 9, 120, '#ce9178', 13)}`, '#1e1e1e'),
+    error: () => svg(`<rect x="44" y="36" width="168" height="88" rx="6" fill="#fff"/><circle cx="72" cy="72" r="14" fill="#e53935"/>${lines(96, 62, 3, 100)}<rect x="160" y="104" width="40" height="12" rx="3" fill="#1a73e8"/>`, '#2b5797'),
+    chat: () => svg(`<rect x="14" y="16" width="120" height="22" rx="11" fill="#e4e6eb"/><rect x="120" y="48" width="120" height="22" rx="11" fill="#0084ff"/><rect x="14" y="80" width="96" height="22" rx="11" fill="#e4e6eb"/><rect x="140" y="112" width="100" height="22" rx="11" fill="#0084ff"/>`, '#fff'),
+    meme: (c) => svg(`<rect x="40" y="18" width="176" height="104" fill="${c || '#c9a46c'}"/><circle cx="128" cy="70" r="28" fill="#f2d7a8"/><rect x="58" y="128" width="140" height="10" rx="3" fill="#fff"/>`, '#111'),
+    game: (c) => svg(`<rect width="256" height="160" fill="${c || '#24324a'}"/><path d="M0 120 L70 70 L120 100 L190 50 L256 90 V160 H0z" fill="#3f6b3a"/><rect x="10" y="10" width="70" height="8" rx="3" fill="#e53935"/><rect x="10" y="22" width="50" height="8" rx="3" fill="#1e88e5"/>`, '#000'),
+    social: () => svg(`<rect x="44" y="8" width="168" height="144" rx="8" fill="#fff"/><circle cx="62" cy="26" r="9" fill="#1877f2"/>${lines(78, 22, 1, 60)}<rect x="54" y="44" width="148" height="70" fill="#d7dfe9"/>${lines(54, 124, 2, 120)}`, '#f0f2f5'),
+    shopping: () => svg(`${[0, 1, 2, 3].map(k => `<rect x="${16 + k * 60}" y="20" width="52" height="60" rx="6" fill="#fff"/><rect x="${16 + k * 60}" y="86" width="44" height="6" rx="2" fill="#f57224"/>`).join('')}${lines(16, 108, 3, 200)}`, '#f5f5f5'),
+    map: () => svg(`<path d="M0 40 C60 60 120 20 256 50 V60 C120 30 60 70 0 50z" fill="#9fc5f8"/><path d="M30 160 L110 70 L180 90 L256 20" stroke="#4285f4" stroke-width="5" fill="none"/><circle cx="180" cy="90" r="8" fill="#ea4335"/>`, '#e8f0e0'),
+    document: () => svg(`<rect x="58" y="8" width="140" height="150" fill="#fff"/>${lines(70, 24, 10, 110, '#c4c4c4', 12)}`, '#525659'),
+    other: (c) => svg(`<rect x="0" y="0" width="256" height="24" fill="#fff"/>${lines(16, 40, 8, 200, c || '#c4c4c4', 13)}`, '#fafafa'),
+    blank: (c) => svg('', c || '#ffffff'),
+  };
+  const KEEP = { receipt: 'Looks like a receipt or payment', school: 'Looks like school work', id_document: 'Looks like an ID or official document',
+    code: 'Shows code', error: 'Shows an error message (may be needed to fix something)', document: 'Looks like a document' };
+  const keepReason = (tags, personal) => { for (const t of tags) if (KEEP[t]) return KEEP[t]; return personal ? 'Looks personal' : null; };
+  let shotId = 100;
+  const shot = (name, daysAgo, kb, tags, caption, text, { personal = false, art = null, sug = null, w = 1920, hgt = 1080 } = {}) => {
+    const id = ++shotId;
+    const it = { id, name: `Screenshot ${name}.png`, size: Math.round(kb * 1024), mtime: now() - daysAgo * DAY, caption, tags,
+      kept_reason: keepReason(tags, personal), width: w, height: hgt, blank: tags.includes('blank'), folder: SHOTS_DIR,
+      suggestion: null, marked: false, checked: false, _text: text,
+      thumb: art === false ? null : (art || ART[tags[0]] || ART.other)() };
+    if (sug && !it.kept_reason) {
+      it.suggestion = { confidence: sug[0], reasons: [sug[1]], keeper_name: sug[2] || null };
+      suggestions.push({ id, name: it.name, path: SHOTS_DIR + '\\' + it.name, size: it.size, confidence: sug[0], kind: 'screenshot',
+        summary: `Screenshot · ${tags.slice(0, 2).join(', ')}${caption ? ` · "${caption}"` : ''}`, reasons: [sug[1]], marked: false, checked: false });
+    }
+    return it;
+  };
+  const shots = [
+    shot('2026-12-01 083112', 11, 412, ['receipt'], 'GCash payment confirmation to a store', 'GCash Ref No 5521 Amount sent PHP 1,250.00', { personal: true }),
+    shot('2026-11-20 191540', 22, 388, ['receipt', 'shopping'], 'Shopee order receipt for headphones', 'Order # 2611 Total amount PHP 899'),
+    shot('2026-11-18 210003', 24, 655, ['school'], 'Google Classroom assignment page', 'Google Classroom Assignment due Friday Science 9'),
+    shot('2026-10-05 140221', 68, 702, ['school'], 'Science quiz module page', 'Quiz 3 Module 2 Learning activity sheet'),
+    shot('2026-09-14 090417', 89, 520, ['id_document'], 'Front of an ID card', 'Republic of the Philippines PhilSys National ID', { personal: true }),
+    shot('2026-12-09 223010', 3, 310, ['code', 'error'], 'Code editor with a Python error', 'Traceback (most recent call last) def main(): import os'),
+    shot('2026-11-02 112233', 40, 280, ['error'], 'App crash message window', 'The application has stopped working error 0x80070005'),
+    shot('2026-12-10 201512', 2, 244, ['chat'], 'Private chat with a friend', 'see you later at 7', { personal: true }),
+    shot('2026-11-29 175801', 13, 260, ['chat'], 'Group chat about weekend plans', 'beach on saturday?'),
+    shot('2026-05-16 221100', 210, 845, ['meme'], 'Cat meme with caption text', 'me at 3am lol', { sug: ['low', 'Meme screenshot, 210 days old'] }),
+    shot('2026-12-04 120501', 8, 790, ['meme'], 'Dog meme about Mondays', 'monday again', { art: () => ART.meme('#7a9a6c') }),
+    shot('2026-08-14 193030', 120, 2300, ['game'], 'Open world game landscape', 'Lv 52 quest complete', { sug: ['low', 'Game screenshot, 120 days old'] }),
+    shot('2026-11-01 230145', 41, 1900, ['game'], 'Shooter game scoreboard', 'VICTORY 13 - 9', { art: () => ART.game('#3a2440'), sug: ['low', 'Game screenshot, 41 days old'] }),
+    shot('2026-02-15 080808', 300, 640, ['social'], 'Social media post with a photo', 'Liked by 120 others', { sug: ['low', 'Social screenshot, 300 days old'] }),
+    shot('2026-07-01 101010', 164, 18, ['blank'], '', '', { sug: ['medium', 'Blank or nearly blank screenshot'] }),
+    shot('2026-07-01 101011', 164, 16, ['blank'], '', '', { art: () => ART.blank('#050505'), sug: ['medium', 'Blank or nearly blank screenshot'] }),
+    shot('2026-10-22 161616', 51, 980, ['map'], 'Map directions to a mall', 'SM North EDSA 12 min'),
+    shot('2026-11-11 111111', 31, 720, ['shopping'], 'Online shop product list', 'Add to cart'),
+    shot('2026-10-30 093000', 43, 410, ['document'], 'PDF document page', 'Section 1 Introduction'),
+    shot('2026-03-02 101511', 285, 530, ['other'], 'Web article about lighthouses', 'Ten facts about lighthouses',
+      { art: () => ART.other('#9aa0a6'), sug: ['medium', 'Almost the same as Pictures\\Screenshots\\Screenshot 2026-03-02 101512.png (that one stays)', 'Screenshot 2026-03-02 101512.png'] }),
+    shot('2026-03-02 101512', 285, 531, ['other'], 'Web article about lighthouses', 'Ten facts about lighthouses', { art: () => ART.other('#9aa0a6') }),
+    shot('2026-12-06 070000', 6, 120, ['other'], 'Weather widget showing rain', 'Rain 27°', { art: false }),
+    shot('2026-11-25 203000', 17, 450, ['other'], 'Music playlist on a phone', 'Liked songs 312'),
+    shot('2026-12-07 185959', 5, 3100, ['other'], 'Desktop with a mountain wallpaper', '', { art: () => ART.game('#557') }),
+  ];
+  // New ones the next "Analyze" run picks up.
+  const pendingShots = [
+    shot('2026-12-11 090100', 1, 300, ['chat'], 'Class group chat announcement', 'no classes tomorrow'),
+    shot('2026-12-11 120000', 1, 22, ['blank'], '', '', { sug: ['medium', 'Blank or nearly blank screenshot'] }),
+    shot('2026-12-11 130500', 1, 500, ['receipt'], 'Maya cash-in receipt', 'Maya Reference No 8812', { personal: true }),
+    shot('2026-12-11 151500', 1, 860, ['meme'], 'Reaction meme', 'bruh'),
+    shot('2026-12-12 080000', 0.2, 410, ['error'], 'Wi-Fi not connected message', 'No internet error'),
+    shot('2026-12-12 081500', 0.2, 610, ['other'], 'Calendar for next week', 'December'),
+  ];
+  // pending suggestions only show up once analyzed
+  const pendingSug = [];
+  pendingShots.forEach(p => { const k = suggestions.findIndex(s => s.id === p.id); if (k >= 0) pendingSug.push(...suggestions.splice(k, 1)); });
+  let shotsRun = null;              // {start, n, textOnly, cancelled, finished}
+  const shotsBlank = { running: false, i: 0, n: 0, current_name: '', done: false, message: '', cancelled: false, error: null, text_only: false, started_at: null, result: null };
+  let shotsLast = { ...shotsBlank };
+  const sugOf = (id) => suggestions.find(s => s.id === id);
+  const shotOut = (s) => {
+    const sg = sugOf(s.id);
+    const { _text, ...rest } = s;       // the "OCR text" never leaves Python in the real app
+    return { ...rest, marked: !!(sg && sg.marked), checked: !!(sg && sg.checked), suggestion: sg ? s.suggestion : null };
+  };
+  const shotsStatus = () => {
+    const by = {};
+    shots.forEach(s => s.tags.forEach(t => { by[t] = (by[t] || 0) + 1; }));
+    const sug = suggestions.filter(s => s.kind === 'screenshot');
+    return { total: shots.length + pendingShots.length, analyzed: shots.length, pending: pendingShots.length,
+      kept: shots.filter(s => s.kept_reason).length,
+      by_tag: Object.fromEntries(Object.entries(by).sort((a, b) => b[1] - a[1])),
+      suggested: sug.length, suggested_bytes: sug.reduce((a, s) => a + s.size, 0), ocr: true, vision_model: 'qwen2.5vl:3b' };
+  };
+  const shotsTick = () => {
+    if (!shotsRun || shotsRun.finished) return;
+    const r = shotsRun;
+    const frac = (Date.now() - r.start) / 5000;
+    const i = r.n ? Math.min(r.n, Math.floor(frac * r.n) + 1) : 0;
+    shotsLast = { ...shotsLast, i, n: r.n, current_name: r.n ? pendingShots[i - 1].name : '' };
+    if (frac >= 1 || r.cancelled) {
+      r.finished = true;
+      const take = r.cancelled ? Math.max(0, i - 1) : r.n;
+      const moved = pendingShots.splice(0, take);
+      moved.forEach(s => { if (r.textOnly) { s.caption = ''; } shots.unshift(s); });
+      const ids = new Set(moved.map(s => s.id));
+      for (let k = pendingSug.length - 1; k >= 0; k--) if (ids.has(pendingSug[k].id)) suggestions.push(...pendingSug.splice(k, 1));
+      const unchanged = shots.length - moved.length;
+      shotsLast = { ...shotsLast, running: false, done: true, cancelled: !!r.cancelled,
+        message: `Analyzed ${take} screenshot(s), ${unchanged} unchanged.` + (r.cancelled ? ' Stopped early; run it again to continue.' : ''),
+        result: { analyzed: take, skipped: unchanged, failed: 0, seconds: (Date.now() - r.start) / 1000, vision_model: r.textOnly ? null : 'qwen2.5vl:3b', ocr: true } };
+    }
+  };
+
   const plan = (name) => {
     const a = apps.find(x => x.name === name);
     if (!a) return { error: `No single installed app matches '${name}'.` };
@@ -121,7 +238,48 @@
           { path: H + '\\AppData\\Local\\CapCut', size: 5.2 * GB, hint: 'CapCut data and cache' },
           { path: 'C:\\Windows\\SoftwareDistribution', size: 3.1 * GB, hint: 'Windows Update files' },
         ],
+        screens: (({ analyzed, total, suggested, suggested_bytes }) => ({ analyzed, total, suggested, suggested_bytes }))(shotsStatus()),
       };
+    },
+    // ---- screenshots
+    async screens_status() { await wait(200); shotsTick(); return { ...shotsStatus(), running: !!(shotsRun && !shotsRun.finished), tags: Object.keys(ART) }; },
+    async screens_start(textOnly) {
+      await wait(120);
+      shotsTick();
+      if (shotsRun && !shotsRun.finished) return { error: 'Screenshots are already being analyzed. Wait for it to finish, or press Cancel.' };
+      shotsRun = { start: Date.now(), n: pendingShots.length, textOnly: textOnly === true, cancelled: false, finished: false };
+      shotsLast = { ...shotsBlank, running: true, text_only: textOnly === true, started_at: now() };
+      return { started: true, text_only: textOnly === true };
+    },
+    async screens_progress() { await wait(40); shotsTick(); return { ...shotsLast }; },
+    async screens_cancel() {
+      await wait(60);
+      const running = !!(shotsRun && !shotsRun.finished);
+      if (running) shotsRun.cancelled = true;
+      return { ok: true, running };
+    },
+    async screens_list(tag, query) {
+      await wait(220);
+      const t = tag ? String(tag).toLowerCase() : null;
+      if (t && !ART[t] && !['suggested', 'kept', 'id_document'].includes(t)) return { error: `Unknown tag '${tag}'.` };
+      const words = String(query || '').toLowerCase().split(/[^\w₱]+/).filter(w => w.length > 1);
+      let list = shots.slice().sort((a, b) => b.mtime - a.mtime);
+      if (words.length) list = list.filter(s => words.every(w => `${s._text} ${s.caption} ${s.tags.join(' ')} ${s.name}`.toLowerCase().includes(w)));
+      if (t === 'suggested') list = list.filter(s => sugOf(s.id));
+      else if (t === 'kept') list = list.filter(s => s.kept_reason);
+      else if (t) list = list.filter(s => s.tags.includes(t));
+      const tk = suggestions.filter(s => s.kind === 'screenshot' && s.marked && s.checked);
+      return { items: list.map(shotOut), count: list.length, query: String(query || ''), tag: t,
+        ticked: { count: tk.length, bytes: tk.reduce((a, s) => a + s.size, 0) } };
+    },
+    async screens_forget(confirm) {
+      await wait(400);
+      if (String(confirm || '').trim().toLowerCase() !== 'forget') return { error: 'Type forget to confirm. Nothing was erased.' };
+      if (shotsRun && !shotsRun.finished) return { error: 'Screenshots are being analyzed. Cancel that first. Nothing was erased.' };
+      const n = shots.length;
+      pendingShots.unshift(...shots.splice(0));
+      for (let k = suggestions.length - 1; k >= 0; k--) if (suggestions[k].kind === 'screenshot') pendingSug.push(...suggestions.splice(k, 1));
+      return { forgotten: n };
     },
     async storage_report(refresh) {
       await wait(refresh ? 1800 : 300);
@@ -249,7 +407,7 @@
         const s = suggestions.find(x => x.id === id);
         if (!s) return;
         if (s.id === 6) { out.refused.push({ id, reasons: ['Word has this document open'] }); return; }
-        if (s.confidence === 'low') { out.needs_override.push({ id, name: s.name, evidence: ['Linis\'s proof is weak (low confidence): similar name to a newer file', 'opened 9 days ago'] }); return; }
+        if (s.confidence === 'low' && s.kind !== 'screenshot') { out.needs_override.push({ id, name: s.name, evidence: ['Linis\'s proof is weak (low confidence): similar name to a newer file', 'opened 9 days ago'] }); return; }
         s.marked = true; s.checked = true; out.marked.push(id);
       });
       return out;
@@ -279,7 +437,11 @@
       const t = suggestions.filter(s => s.marked && s.checked && s.id !== 3);
       if (!t.length) return { error: 'Nothing is ticked (or nothing passed the safety re-check).' };
       const bytes = t.reduce((a, x) => a + x.size, 0);
-      t.forEach(s => suggestions.splice(suggestions.indexOf(s), 1));
+      t.forEach(s => {
+        suggestions.splice(suggestions.indexOf(s), 1);
+        const k = shots.findIndex(x => x.id === s.id);
+        if (k >= 0) shots.splice(k, 1);
+      });
       const id = nextBatch++;
       bin.push({ id, label: `Clean: ${t.length} files`, started_at: now(), items: t.length, bytes });
       return { batch_id: id, recycled: t.length, bytes, skipped: [], error: null };

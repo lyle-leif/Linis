@@ -47,6 +47,7 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "big_batch_files": 200,
     "ollama_model": "auto",  # "auto" = best installed (llm.PREFERRED_MODELS)
     "ollama_url": "http://localhost:11434",
+    "vision_model": "auto",  # screenshots: "auto" = qwen2.5vl:3b etc. if installed, "off" = text only
     "agent_max_steps": 6,  # tool-call rounds per question for the chat assistant
 }
 

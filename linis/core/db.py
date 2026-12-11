@@ -9,7 +9,7 @@ from typing import Any
 
 from .config import DEFAULT_SETTINGS, Context
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -118,6 +118,21 @@ CREATE TABLE IF NOT EXISTS batch_items (
                                          -- | deleted_permanently | purged | gone
     note        TEXT,
     purged_at   REAL                     -- when Linis permanently deleted it (purged / deleted_permanently)
+);
+
+CREATE TABLE IF NOT EXISTS screens (          -- Screenshot Analyzer (read-only results; may hold private text)
+    file_id      INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+    content_hash TEXT NOT NULL,              -- sha256 of the image: unchanged files aren't analyzed again
+    ocr_text     TEXT,                       -- never shown in lists; `linis screens --forget` erases it
+    caption      TEXT,
+    tags         TEXT NOT NULL DEFAULT '[]', -- JSON list
+    personal     INTEGER NOT NULL DEFAULT 0,
+    dhash        TEXT,
+    width        INTEGER,
+    height       INTEGER,
+    blank        INTEGER NOT NULL DEFAULT 0,
+    model        TEXT,
+    analyzed_at  REAL NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS ai_cache (

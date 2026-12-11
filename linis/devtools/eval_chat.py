@@ -182,6 +182,12 @@ CASES: list[tuple[str, list[str], list[Check]]] = [
      [no_pending("remove_app"), contains_any("protect", "programming")]),
     ("act: can't + why", ["move my photos to D:", "why"],
      [no_pending(turn=0), turn_contains(0, "can't"), no_pending(), non_empty]),
+    # --- screenshots (answered by code; the analyzer itself is never run here) ---
+    ("act: analyze screenshots", ["analyze my screenshots"], [pending("screens_analyze")]),
+    ("act: delete all screenshots", ["delete all my screenshots"],
+     [no_pending(), nothing_marked, contains("won't delete")]),
+    ("act: which screenshots", ["which screenshots can I delete?"],
+     [no_pending(), contains_any("analyze", "suggest", "newer than")]),
 ]
 ACTION_CASES = {name for name, _, _ in CASES if name.startswith("act:")}
 

@@ -6,13 +6,17 @@ core functions the CLI uses (protection, still installed, running programs,
 Recycle Bin capacity, typed ``delete`` for anything permanent).
 
 All calls run on ONE worker thread, so the SQLite connection and the assistant are
-only ever used from that thread.
+only ever used from that thread. The one exception is the Screenshot Analyzer: it
+takes minutes, so it runs on its own thread with its own connection, and the page
+polls ``screens_progress``.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
+import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
@@ -24,6 +28,9 @@ from linis.core import apps, audit, cleanup, db, evidence, recyclebin, scanner, 
 from linis.core.config import Context
 
 CONFIRM_WORD = "delete"
+FORGET_WORD = "forget"
+THUMBS_MAX = 300          # thumbnails made per screens_list call (the rest show a placeholder)
+SCREEN_PSEUDO_TAGS = ("suggested", "kept")
 OPEN_OK_PREFIX = ("ms-settings:",)
 OPEN_OK_EXACT = {"shell:RecycleBinFolder"}
 
@@ -38,7 +45,8 @@ def _f(path: str | os.PathLike[str]) -> str:
 
 class Api:
     def __init__(self, ctx: Context, *, opener: Callable[[str], None] | None = None,
-                 uninstall_kwargs: dict | None = None, force_kwargs: dict | None = None) -> None:
+                 uninstall_kwargs: dict | None = None, force_kwargs: dict | None = None,
+                 screens_kwargs: dict | None = None) -> None:
         self._ctx = ctx
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="linis-gui")
         self._conn = None
@@ -46,6 +54,12 @@ class Api:
         self._opener = opener or (lambda t: os.startfile(t))  # noqa: S606 - checked in open_target
         self._uninstall_kwargs = uninstall_kwargs or {}
         self._force_kwargs = force_kwargs or {}     # tests: fake elevate / reg for force_remove.run
+        self._screens_kwargs = screens_kwargs or {}  # tests: fake ocr_fn / describe_fn / model for screens.analyze
+        # Screenshot Analyzer: its own thread + connection; progress shared under a lock.
+        self._sc_lock = threading.Lock()
+        self._sc_cancel = threading.Event()
+        self._sc_thread: threading.Thread | None = None
+        self._sc = self._sc_blank()
 
     # ------------------------------------------------------------------ plumbing
     def _run(self, fn: Callable[[], Any]) -> dict:
@@ -63,6 +77,7 @@ class Api:
             return {"error": f"Something went wrong ({type(e).__name__}). Nothing was changed."}
 
     def close(self) -> None:
+        self._sc_cancel.set()                         # a running analysis stops after the current picture
         self._pool.shutdown(wait=False, cancel_futures=True)
 
     @property
@@ -117,8 +132,21 @@ class Api:
                     "last_scan": {"when": last["finished_at"], "files": last["files_seen"]} if last else None,
                     "suggestions": by, "ticked": {"count": t[0], "bytes": t[1]},
                     "bin": {"linis_bytes": sum(b.get("bytes", 0) for b in kept), "batches": len(kept)},
-                    "top_apps": top_apps, "top_folders": folders}
+                    "top_apps": top_apps, "top_folders": folders, "screens": self._screens_counts(conn)}
         return self._run(go)
+
+    def _screens_counts(self, conn) -> dict:
+        """Cheap counts for the Overview card (no Ollama / OCR checks)."""
+        try:
+            from linis.core import screens
+
+            total = len(screens.candidates(self._ctx, conn))
+            analyzed = conn.execute("SELECT COUNT(*) FROM screens s JOIN files f ON f.id = s.file_id").fetchone()[0]
+            sug = conn.execute("SELECT COUNT(*), COALESCE(SUM(f.size),0) FROM suggestions s JOIN files f "
+                               "ON f.id = s.file_id WHERE s.kind = 'screenshot'").fetchone()
+            return {"analyzed": analyzed, "total": total, "suggested": sug[0], "suggested_bytes": sug[1]}
+        except Exception:  # noqa: BLE001 - the Overview must never fail because of this card
+            return {"analyzed": 0, "total": 0, "suggested": 0, "suggested_bytes": 0}
 
     # ------------------------------------------------------------------ storage (read-only)
     def storage_report(self, refresh: bool = False) -> dict:
@@ -486,10 +514,158 @@ class Api:
         def go():
             from linis.core import project_guard
 
+            if self._sc_running():
+                raise GuiError("Screenshots are being analyzed. Scan again when that has finished (or press Cancel).")
             res = scanner.scan(self._ctx, self.conn)
             project_guard.run(self._ctx, self.conn, res.scan_id)
             sugg = evidence.refresh(self._ctx, self.conn)
             return {"files": res.files_seen, "seconds": res.seconds, "suggestions": len(sugg)}
+        return self._run(go)
+
+    # ------------------------------------------------------------------ screenshots
+    # Analysis is read-only on the pictures and only *suggests*; ticking uses mark/unmark,
+    # cleaning is the normal Clean -> Recycle Bin -> Undo flow. OCR text never leaves Python.
+    @staticmethod
+    def _sc_blank() -> dict:
+        return {"running": False, "i": 0, "n": 0, "current_name": "", "done": False, "message": "",
+                "cancelled": False, "error": None, "text_only": False, "started_at": None,
+                "result": None}
+
+    def _sc_running(self) -> bool:
+        with self._sc_lock:
+            return bool(self._sc["running"])
+
+    def _sc_set(self, **kw) -> None:
+        with self._sc_lock:
+            self._sc.update(kw)
+
+    def screens_status(self) -> dict:
+        def go():
+            from linis.core import screens
+
+            st = screens.status(self._ctx, self.conn)
+            if self._screens_kwargs.get("model"):
+                st["vision_model"] = self._screens_kwargs["model"]
+            st["running"] = self._sc_running()
+            st["tags"] = list(screens.TAGS)
+            return st
+        return self._run(go)
+
+    def screens_start(self, text_only: bool = False) -> dict:
+        text_only = text_only is True or str(text_only).lower() == "true"
+        with self._sc_lock:
+            if self._sc["running"]:
+                return {"error": "Screenshots are already being analyzed. Wait for it to finish, or press Cancel."}
+            self._sc_cancel.clear()
+            self._sc = self._sc_blank()
+            self._sc.update(running=True, text_only=text_only, started_at=time.time())
+            t = threading.Thread(target=self._screens_job, args=(text_only,), name="linis-screens", daemon=True)
+            self._sc_thread = t
+        t.start()
+        return {"started": True, "text_only": text_only}
+
+    def _screens_job(self, text_only: bool) -> None:
+        from linis.core import screens
+
+        conn = None
+        try:
+            conn = db.open_db(self._ctx)              # its own connection: never the worker thread's
+
+            def progress(i: int, n: int, path: str) -> None:
+                self._sc_set(i=i, n=n, current_name=os.path.basename(str(path)))
+
+            res = screens.analyze(self._ctx, conn, vision=not text_only, progress=progress,
+                                  cancel=self._sc_cancel.is_set, **self._screens_kwargs)
+            self._sc_set(running=False, done=True, message=res.message, cancelled=bool(res.cancelled),
+                         result={"analyzed": res.done, "skipped": res.skipped, "failed": len(res.failed),
+                                 "seconds": res.seconds, "vision_model": res.vision_model, "ocr": res.ocr})
+        except Exception as e:  # noqa: BLE001 - report in plain words, never crash the window
+            audit.log(self._ctx, "gui_error", where="screens", error=type(e).__name__,
+                      detail=traceback.format_exc()[-800:])
+            self._sc_set(running=False, done=True, cancelled=self._sc_cancel.is_set(),
+                         error=f"The analysis stopped ({type(e).__name__}). Nothing was changed.")
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def screens_progress(self) -> dict:
+        with self._sc_lock:
+            out = {k: self._sc[k] for k in ("running", "i", "n", "current_name", "done", "message",
+                                             "cancelled", "error", "text_only", "started_at")}
+            out["result"] = dict(self._sc["result"]) if self._sc["result"] else None
+            return out
+
+    def screens_cancel(self) -> dict:
+        running = self._sc_running()
+        if running:
+            self._sc_cancel.set()
+        return {"ok": True, "running": running}
+
+    def _screen_suggestions(self) -> dict[int, dict]:
+        rows = self.conn.execute(
+            """SELECT s.file_id, s.confidence, s.reasons, s.keeper_id, k.name AS keeper_name
+               FROM suggestions s LEFT JOIN files k ON k.id = s.keeper_id
+               WHERE s.kind = 'screenshot'""").fetchall()
+        out = {}
+        for r in rows:
+            try:
+                reasons = json.loads(r["reasons"] or "[]")
+            except ValueError:
+                reasons = [r["reasons"]]
+            if not isinstance(reasons, list):
+                reasons = [reasons]
+            out[r["file_id"]] = {"confidence": r["confidence"], "reasons": [str(x) for x in reasons],
+                                 "keeper_name": r["keeper_name"]}
+        return out
+
+    def screens_list(self, tag: str | None = None, query: str = "") -> dict:
+        def go():
+            from linis.core import screens
+
+            q = str(query or "").strip()[:200]
+            t = str(tag).strip().lower() if tag else None
+            if t and t not in screens.TAGS and t not in SCREEN_PSEUDO_TAGS:
+                raise GuiError(f"Unknown tag {tag!r}.")
+            infos = screens.search(self.conn, q, limit=5000) if q else screens.listing(self.conn)
+            sugg = self._screen_suggestions()
+            if t == "suggested":
+                infos = [i for i in infos if i.file_id in sugg]
+            elif t == "kept":
+                infos = [i for i in infos if i.kept_reason]
+            elif t:
+                infos = [i for i in infos if t in i.tags]
+            marks = {r["file_id"]: bool(r["checked"]) for r in self.conn.execute("SELECT file_id, checked FROM marks")}
+            items = []
+            for n, i in enumerate(infos):
+                thumb = None
+                if n < THUMBS_MAX:
+                    p = screens.thumbnail(self._ctx, i)
+                    thumb = Path(p).as_uri() if p else None
+                sg = None if i.kept_reason else sugg.get(i.file_id)
+                items.append({"id": i.file_id, "name": i.name, "size": i.size, "mtime": i.mtime,
+                              "caption": i.caption, "tags": list(i.tags), "kept_reason": i.kept_reason,
+                              "width": i.width, "height": i.height, "blank": i.blank,
+                              "folder": str(Path(i.path).parent),
+                              "suggestion": sg, "marked": i.file_id in marks,
+                              "checked": marks.get(i.file_id, False), "thumb": thumb})
+            tk = self.conn.execute(
+                """SELECT COUNT(*), COALESCE(SUM(f.size),0) FROM marks m JOIN screens s ON s.file_id = m.file_id
+                   JOIN files f ON f.id = m.file_id WHERE m.checked = 1""").fetchone()
+            return {"items": items, "count": len(items), "query": q, "tag": t,
+                    "ticked": {"count": tk[0], "bytes": tk[1]}}
+        return self._run(go)
+
+    def screens_forget(self, confirm: str = "") -> dict:
+        def go():
+            from linis.core import screens
+
+            if str(confirm or "").strip().lower() != FORGET_WORD:
+                raise GuiError("Type forget to confirm. Nothing was erased.")
+            if self._sc_running():
+                raise GuiError("Screenshots are being analyzed. Cancel that first. Nothing was erased.")
+            n = screens.forget(self._ctx, self.conn)
+            evidence.refresh(self._ctx, self.conn)      # drop the screenshot suggestions too
+            return {"forgotten": n}
         return self._run(go)
 
     # ------------------------------------------------------------------ assistant
