@@ -102,7 +102,7 @@ Never auto-suggested (still markable by hand, with a warning): files in Document
 ### 6.5 File summaries ("what is this file for?")
 - **Facts summary** (always on, no AI): one line from metadata and safe peeks.
   *e.g.* `Installer · Discord · from discord.com · 3 months old · Discord is installed`
-- **AI summary** (optional, **v0.2**): local Ollama, `qwen2.5:3b` by default. 1–2 sentences plus an advisory verdict (keep / probably safe / unsure). Cached by file hash. Runs only on demand or for the review list.
+- **AI summary** (optional, **v0.2**): local Ollama, `qwen2.5:3b` by default. 1–2 sentences plus an advisory verdict (keep / probably safe / unsure). Cached by file hash. Runs only on demand or for the review list. **The AI is never more permissive than Linis's evidence:** a "probably safe" answer is shown as "unsure" unless Linis itself has high/medium proof and the file isn't personal or important.
 - The AI is **advice only**. It can never tick a file, raise confidence or override a block. Secret or hard-blocked files are never read or sent to the model.
 
 ### 6.6 Review, clean and undo

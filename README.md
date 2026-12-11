@@ -33,8 +33,8 @@ linis undo          # changed your mind? restores the last clean
 
 | Group | Commands |
 |---|---|
-| Look (read-only) | `scan`, `status`, `projects`, `files`, `dupes`, `show <id>` |
-| Decide | `quick`, `review`, `mark <id…>`, `unmark <id…>`, `keep <id…>` / `keep --pattern "*.psd"` |
+| Look (read-only) | `scan`, `status`, `projects`, `files`, `dupes`, `show <id>`, `explain <id>` |
+| Decide | `quick`, `review [--ai]`, `mark <id…>`, `unmark <id…>`, `keep <id…>` / `keep --pattern "*.psd"` |
 | Act | `clean [--dry-run]`, `undo [batch]`, `history`, `move <id> <folder>` |
 | Settings | `config folders list/add/remove/reset`, `config rules`, `config set <rule> <value>`, `info` |
 
@@ -44,6 +44,20 @@ Every suggestion has a **confidence** level:
 - ●○○ **low:** big and old. Shown only with `linis files --all`.
 
 Personal files (documents, photos, videos), recent files and important-sounding names (resume, thesis, receipt …) are never pre-ticked.
+
+## Optional: AI summaries (local)
+
+With [Ollama](https://ollama.com) running, `linis explain <id>` asks a local model (default `qwen2.5:3b`) what a file is for, and `linis review --ai` adds that note to every file in the review list.
+
+- **Advice only.** It never ticks, unticks or deletes anything, and it can't be more permissive than Linis's evidence: if Linis has no proof a file is redundant, "probably safe" is shown as "unsure".
+- **Never sees protected files.** Secrets, project files, system files and cloud-only files are never read or sent.
+- **Local only.** Linis refuses any Ollama address that isn't `localhost`. The model gets a short text digest (facts plus at most about 2,000 characters), never the raw file.
+- Answers are cached, so a file is only asked about once (use `--refresh` to ask again). The first call is slow while Ollama loads the model.
+
+```powershell
+ollama pull qwen2.5:3b
+linis explain 42
+```
 
 Every action is written to `%USERPROFILE%\.linis\audit.log`.
 

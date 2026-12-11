@@ -123,3 +123,10 @@ def test_scan_outside_roots_command(sandbox):
     r = run(sandbox, "scan", str(sandbox / "remotes"))
     assert r.exit_code == 2
     assert "not inside a configured scan folder" in r.output
+
+
+def test_review_list_shows_ticked_boxes(sandbox):
+    run(sandbox, "scan")
+    run(sandbox, "quick", "--no-review")
+    r = run(sandbox, "review", "--list")
+    assert r.output.count("[x]") == 6 and r.output.count("[ ]") == 1

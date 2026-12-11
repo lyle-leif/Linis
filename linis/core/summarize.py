@@ -7,6 +7,8 @@ Neither ever opens secrets or cloud-only placeholders.
 
 from __future__ import annotations
 
+import logging
+
 import os
 import struct
 import time
@@ -108,6 +110,9 @@ def _image_size(path: Path) -> tuple[int, int] | None:
     if head[:6] in (b"GIF87a", b"GIF89a"):
         return struct.unpack("<HH", head[6:10])
     return None
+
+
+logging.getLogger("pypdf").setLevel(logging.ERROR)  # broken PDFs: no console noise
 
 
 def peek(path: str | Path, label: str, *, cloud_only: bool = False, max_lines: int = 12) -> Peek:

@@ -78,7 +78,7 @@ def info() -> None:
 
 from linis.core import evidence, project_guard  # noqa: E402
 
-from . import clean_cmd, files_cmd, projects_cmd, review_cmd, scan_cmd  # noqa: E402
+from . import ai_cmd, clean_cmd, files_cmd, projects_cmd, review_cmd, scan_cmd  # noqa: E402
 
 
 def _guard_hook(ctx, conn, result) -> None:
@@ -95,7 +95,8 @@ after_scan_hooks.extend([_guard_hook, _evidence_hook])
 
 LOOK, DECIDE, ACT, SETTINGS = "1 · Look (read-only)", "2 · Decide", "3 · Act (Recycle Bin)", "Settings"
 
-for fn in (scan_cmd.scan, files_cmd.status, projects_cmd.projects, files_cmd.files, files_cmd.dupes, files_cmd.show):
+for fn in (scan_cmd.scan, files_cmd.status, projects_cmd.projects, files_cmd.files, files_cmd.dupes, files_cmd.show,
+           ai_cmd.explain):
     app.command(rich_help_panel=LOOK)(fn)
 for fn in (review_cmd.quick, review_cmd.review, review_cmd.mark, review_cmd.unmark, review_cmd.keep):
     app.command(rich_help_panel=DECIDE)(fn)

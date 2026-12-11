@@ -24,7 +24,8 @@ RULES = {
     "large_file_age_days": "'Big old file' age threshold (days)",
     "big_batch_files": "Batches with at least this many files need the count typed to confirm",
     "big_batch_bytes": "Batches at least this big (bytes) need the count typed to confirm",
-    "ollama_model": "Local model for AI summaries (v0.2)",
+    "ollama_model": "Local Ollama model for linis explain / review --ai",
+    "ollama_url": "Ollama address — must be on this laptop (localhost)",
 }
 
 
@@ -153,6 +154,14 @@ def set_rule(key: str, value: str) -> None:
             raise typer.Exit(1)
     else:
         parsed = value
+    if key == "ollama_url":
+        from linis.core.ai_summary import AIError, ensure_local
+
+        try:
+            ensure_local(value)
+        except AIError as e:
+            console.print(f"[warn]{escape(str(e))}[/]")
+            raise typer.Exit(1)
     db.set_setting(conn, key, parsed)
     audit.log(ctx, "config_set", key=key, value=parsed)
     console.print(f"[ok]✓[/] {key} = {parsed}. Run [title]linis scan[/] to re-evaluate suggestions.")

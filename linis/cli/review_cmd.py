@@ -86,7 +86,7 @@ def keep(
         console.print("Give file IDs or --pattern. See linis keep --help")
 
 
-def _print_list(marks: list[dict], ctx) -> None:
+def _print_list(marks: list[dict], ctx, ai: dict[int, str] | None = None) -> None:
     t = Table(header_style="muted", border_style="grey30", expand=True)
     t.add_column("", no_wrap=True)
     t.add_column("ID", style="id", justify="right")
@@ -96,10 +96,11 @@ def _print_list(marks: list[dict], ctx) -> None:
     t.add_column("Why", style="muted", overflow="fold", ratio=4)
     for m in marks:
         conf = m["confidence"]
-        t.add_row("[danger][x][/]" if m["checked"] else "[ ]", str(m["file_id"]),
+        t.add_row("[danger]\\[x][/]" if m["checked"] else "[ ]", str(m["file_id"]),
                   f"[{CONF_STYLE[conf]}]{CONF_DOT[conf]}[/]" if conf else "[muted]manual[/]",
                   escape(_rel(m["path"], ctx)), human_size(m["size"]),
-                  escape(m["summary"] or (m["reasons"][0] if m["reasons"] else "marked by you")))
+                  escape(m["summary"] or (m["reasons"][0] if m["reasons"] else "marked by you"))
+                  + ("\n[silver]" + escape(ai[m["file_id"]]) + "[/]" if ai and m["file_id"] in ai else ""))
     console.print(t)
 
 
@@ -117,6 +118,7 @@ def review(
     list_: bool = typer.Option(False, "--list", help="Print the list instead of the interactive checklist."),
     check: Optional[List[int]] = typer.Option(None, "--check", help="Tick these IDs."),
     uncheck: Optional[List[int]] = typer.Option(None, "--uncheck", help="Untick these IDs."),
+    ai: bool = typer.Option(False, "--ai", help="Add a local AI summary per file (Ollama; advice only)."),
 ) -> None:
     """Checklist of everything marked. Untick what you want to keep."""
     from .main import get_ctx
@@ -134,8 +136,13 @@ def review(
             cleanup.set_checked(ctx, conn, fid, False)
         _summary_line(conn)
         return
+    notes: dict[int, str] = {}
+    if ai:
+        from .ai_cmd import ai_notes
+
+        notes = ai_notes(ctx, conn, [m["file_id"] for m in marks])
     if list_ or not sys.stdin.isatty() or not sys.stdout.isatty():
-        _print_list(marks, ctx)
+        _print_list(marks, ctx, notes)
         _summary_line(conn)
         return
 
@@ -144,6 +151,8 @@ def review(
         note = m["summary"] or (m["reasons"][0] if m["reasons"] else "marked by you")
         if m["onedrive"]:
             note += " · OneDrive"
+        if m["file_id"] in notes:
+            note += " · " + notes[m["file_id"]]
         items.append(Item(m["file_id"], _rel(m["path"], ctx), m["size"], bool(m["checked"]), note))
     state = run_checklist(items, "Review — untick anything you want to keep")
     if state is None:
@@ -174,4 +183,4 @@ def quick(no_review: bool = typer.Option(False, "--no-review", help="Only mark; 
     if no_review:
         _summary_line(conn)
         return
-    review(list_=False, check=None, uncheck=None)
+    review(list_=False, check=None, uncheck=None, ai=False)
