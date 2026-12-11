@@ -69,9 +69,20 @@ def info() -> None:
     console.print(t)
 
 
-from . import scan_cmd  # noqa: E402
+from linis.core import project_guard  # noqa: E402
+
+from . import projects_cmd, scan_cmd  # noqa: E402
+
+
+def _guard_hook(ctx, conn, result) -> None:
+    """Checking projects"""
+    project_guard.run(ctx, conn, result.scan_id)
+
+
+after_scan_hooks.append(_guard_hook)
 
 app.command()(scan_cmd.scan)
+app.command()(projects_cmd.projects)
 
 
 def run() -> None:

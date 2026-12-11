@@ -100,6 +100,9 @@ def build_sandbox(root: str | os.PathLike[str], *, with_repos: bool = True) -> P
     if home.exists() and any(home.iterdir()):
         raise FileExistsError(f"Sandbox folder is not empty: {home}")
     home.mkdir(parents=True, exist_ok=True)
+    from linis.core.config import SANDBOX_MARKER
+
+    (home / SANDBOX_MARKER).write_text("Fake home folder for testing Linis. Safe to delete.\n")
 
     dl = home / "Downloads"
     od = home / "OneDrive"
@@ -181,7 +184,9 @@ def _build_repos(home: Path, desktop: Path) -> None:
 
     # Dirty repo (uncommitted change).
     dirty = _repo(desktop / "dirty-repo", {"app.py": "v = 1\n"}, remote="git@github.com:example/dirty-repo.git")
-    _write(dirty / "app.py", "v = 2\n")
+    # A real edit: different size and a recent timestamp. (Same size + same mtime
+    # would let git's stat cache think nothing changed — the "racy git" case.)
+    _write(dirty / "app.py", "v = 2  # edited\n", age_days=1)
 
     # Repo with an unpushed commit (local bare remote stands in for GitHub).
     bare = home / "remotes" / "unpushed.git"

@@ -19,6 +19,13 @@ from pathlib import Path
 
 APP_DIR_NAME = ".linis"
 SANDBOX_ENV = "LINIS_SANDBOX"
+SANDBOX_MARKER = ".linis-sandbox"  # file at the top of every sandbox
+
+
+def is_foreign_sandbox(folder: str | os.PathLike[str], home: Path) -> bool:
+    """A sandbox folder that is not the one we're running in — skip it entirely."""
+    folder = Path(folder)
+    return os.path.normcase(str(folder)) != os.path.normcase(str(home)) and (folder / SANDBOX_MARKER).is_file()
 
 # Windows Known Folder IDs (KNOWNFOLDERID).
 _KNOWN_FOLDERS = {

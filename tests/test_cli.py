@@ -29,6 +29,16 @@ def test_scan_command(sandbox):
     assert "Nothing was changed" in r.output
 
 
+def test_projects_command(sandbox):
+    run(sandbox, "scan")
+    r = run(sandbox, "projects")
+    assert r.exit_code == 0, r.output
+    for name in ("hello-repo", "dirty-repo", "unpushed-repo", "cosmic", "py-notes"):
+        assert name in r.output
+    assert "uncommitted" in r.output and "unpushed" in r.output and "no git" in r.output
+    assert "delete" not in r.output.lower().replace("never deletes", "")
+
+
 def test_scan_outside_roots_command(sandbox):
     r = run(sandbox, "scan", str(sandbox / "remotes"))
     assert r.exit_code == 2

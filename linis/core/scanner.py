@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import safety
-from .config import Context, canonical, is_within
+from .config import Context, canonical, is_foreign_sandbox, is_within
 
 PARTIAL_BYTES = 64 * 1024
 CHUNK = 1024 * 1024
@@ -107,7 +107,7 @@ def _walk(root: Path, ctx: Context, result: ScanResult, progress: Progress | Non
                         if name.startswith(".") or name.lower() in SKIP_DIRS:
                             continue
                         p = Path(entry.path)
-                        if any(is_within(p, d) for d in blocked_dirs):
+                        if any(is_within(p, d) for d in blocked_dirs) or is_foreign_sandbox(p, ctx.home):
                             continue
                         if safety.has_git(p):
                             result.repos_skipped.append(p)  # protected: not indexed
