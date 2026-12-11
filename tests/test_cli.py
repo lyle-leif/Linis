@@ -86,6 +86,39 @@ def test_quick_review_mark_keep_flow(sandbox):
     assert "Unmarked" in r.output
 
 
+def test_clean_undo_history_cli(sandbox):
+    run(sandbox, "scan")
+    run(sandbox, "quick")
+    r = run(sandbox, "clean", "--dry-run")
+    assert r.exit_code == 0 and "Dry run" in r.output and (sandbox / "Downloads" / "DiscordSetup.exe").exists()
+    r = run(sandbox, "clean", input="n\n")
+    assert r.exit_code == 1 and "Cancelled" in r.output and (sandbox / "Downloads" / "DiscordSetup.exe").exists()
+    r = run(sandbox, "clean", input="y\n")
+    assert r.exit_code == 0, r.output
+    assert "Moved 6 file(s)" in r.output and not (sandbox / "Downloads" / "DiscordSetup.exe").exists()
+    r = run(sandbox, "history")
+    assert "linis undo 1" in r.output
+    r = run(sandbox, "undo")
+    assert r.exit_code == 0 and "6 restored" in r.output and (sandbox / "Downloads" / "DiscordSetup.exe").exists()
+    assert "restored" in run(sandbox, "history").output
+
+
+def test_big_batch_needs_typed_count(sandbox):
+    run(sandbox, "scan")
+    import sqlite3, json
+
+    conn = sqlite3.connect(sandbox / ".linis" / "linis.db")
+    conn.execute("INSERT INTO settings(key, value) VALUES ('big_batch_files', ?)", (json.dumps(2),))
+    conn.commit()
+    run(sandbox, "quick")
+    r = run(sandbox, "clean", input="y\n")  # 'y' is not the count
+    assert r.exit_code == 1 and "Cancelled" in r.output
+    assert (sandbox / "Downloads" / "DiscordSetup.exe").exists()
+    r = run(sandbox, "clean", input="6\n")
+    assert r.exit_code == 0 and "Moved 6" in r.output
+    run(sandbox, "undo")
+
+
 def test_scan_outside_roots_command(sandbox):
     r = run(sandbox, "scan", str(sandbox / "remotes"))
     assert r.exit_code == 2

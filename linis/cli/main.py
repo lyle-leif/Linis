@@ -71,7 +71,7 @@ def info() -> None:
 
 from linis.core import evidence, project_guard  # noqa: E402
 
-from . import files_cmd, projects_cmd, review_cmd, scan_cmd  # noqa: E402
+from . import clean_cmd, files_cmd, projects_cmd, review_cmd, scan_cmd  # noqa: E402
 
 
 def _guard_hook(ctx, conn, result) -> None:
@@ -97,6 +97,10 @@ app.command()(review_cmd.mark)
 app.command()(review_cmd.unmark)
 app.command()(review_cmd.keep)
 app.command()(review_cmd.review)
+app.command()(clean_cmd.clean)
+app.command()(clean_cmd.undo)
+app.command()(clean_cmd.history)
+app.command()(clean_cmd.move)
 
 
 def run() -> None:

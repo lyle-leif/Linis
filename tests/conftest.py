@@ -37,6 +37,26 @@ def sandbox(sandbox_template: Path, tmp_path: Path) -> Path:
     return dest.resolve()
 
 
+@pytest.fixture(autouse=True)
+def _return_test_files_from_recycle_bin(tmp_path: Path):
+    """Safety net: tests use the real Recycle Bin with fake files.
+
+    If a test fails half-way, its fake files could stay in the user's bin.
+    After every test, restore anything that came from this test's temp folder
+    (moving it back — nothing is ever permanently deleted).
+    """
+    yield
+    from linis.core import recyclebin
+    from linis.core.config import is_within
+
+    for e in recyclebin.list_entries("C:"):
+        if is_within(e.original, tmp_path):
+            try:
+                recyclebin.restore(e)
+            except OSError:
+                pass
+
+
 @pytest.fixture
 def ctx(sandbox: Path):
     return make_context(sandbox)
