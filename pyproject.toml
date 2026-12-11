@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "linis"
+version = "0.1.0.dev0"
+description = "Linis — a local, safety-first cleanup tool for a Windows developer laptop."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "typer>=0.15",
+    "rich>=13",
+    "questionary>=2",
+    "send2trash>=1.8",
+    "pypdf>=5",
+    "python-docx>=1.1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+linis = "linis.cli.main:run"
+
+[tool.setuptools.packages.find]
+include = ["linis*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
