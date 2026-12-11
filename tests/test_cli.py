@@ -64,6 +64,28 @@ def test_status_files_dupes_show(sandbox):
     assert "secret" in r.output and "API_KEY" not in r.output
 
 
+def test_quick_review_mark_keep_flow(sandbox):
+    run(sandbox, "scan")
+    r = run(sandbox, "quick")  # not a TTY -> prints the list instead of the checklist
+    assert r.exit_code == 0, r.output
+    assert "pre-ticked 6" in r.output and "Nothing is deleted yet" in r.output
+    import sqlite3
+
+    conn = sqlite3.connect(sandbox / ".linis" / "linis.db")
+    env_id = conn.execute("SELECT id FROM files WHERE name = '.env'").fetchone()[0]
+    r = run(sandbox, "mark", str(env_id))
+    assert r.exit_code == 1 and "refused" in r.output and "secret" in r.output
+    thumbs = conn.execute("SELECT id FROM files WHERE name = 'Thumbs.db'").fetchone()[0]
+    r = run(sandbox, "review", "--uncheck", str(thumbs))
+    assert "5 file(s) ticked" in r.output
+    r = run(sandbox, "keep", "--pattern", "*.exe")
+    assert r.exit_code == 0
+    r = run(sandbox, "review", "--list")
+    assert "DiscordSetup.exe" not in r.output and "project.zip" in r.output
+    r = run(sandbox, "unmark", "--all")
+    assert "Unmarked" in r.output
+
+
 def test_scan_outside_roots_command(sandbox):
     r = run(sandbox, "scan", str(sandbox / "remotes"))
     assert r.exit_code == 2
