@@ -119,6 +119,14 @@ from .watch_cmd import watch  # noqa: E402
 
 app.command(rich_help_panel=LOOK)(watch)
 
+@app.command("gui", rich_help_panel=LOOK)
+def gui_cmd(debug: bool = typer.Option(False, "--debug", help="Open the developer tools too.")) -> None:
+    """Open the desktop app (black theme). Same safe core: everything asks you first."""
+    from linis.gui.app import run as run_gui
+
+    run_gui(get_ctx(), debug=debug)
+
+
 from .bin_cmd import bin_app  # noqa: E402
 
 app.add_typer(bin_app, name="bin", rich_help_panel=ACT)

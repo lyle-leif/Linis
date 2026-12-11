@@ -1,0 +1,1603 @@
+/* Linis desktop app — page logic.
+ *
+ * Talks to Python ONLY through window.pywebview.api.<method>(...) (see ../API.md).
+ * Safety lives in Python: this page never sends a path to delete, only app names,
+ * modes, IDs and the word the user typed.
+ *
+ * Every piece of text that comes from Python (paths, names, summaries) is put into
+ * the DOM with textContent (via h()) — never innerHTML. The only innerHTML uses are
+ * constant SVG icons and the chat markdown renderer, which escapes first.
+ */
+'use strict';
+
+(() => {
+  // ================================================================== helpers
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+  const PROPS = new Set(['disabled', 'checked', 'hidden', 'value', 'selected', 'readOnly', 'indeterminate']);
+
+  /** Build an element. Strings become text nodes (safe). `html` is for constant markup only. */
+  function h(tag, props, ...kids) {
+    const n = document.createElement(tag);
+    if (props) {
+      for (const [k, v] of Object.entries(props)) {
+        if (v === undefined || v === null) continue;
+        if (k === 'class') n.className = v;
+        else if (k === 'text') n.textContent = String(v);
+        else if (k === 'html') n.innerHTML = v;
+        else if (k.startsWith('on') && typeof v === 'function') n.addEventListener(k.slice(2), v);
+        else if (k === 'style' && typeof v === 'object') Object.assign(n.style, v);
+        else if (PROPS.has(k)) n[k] = v;
+        else if (v === false) continue;
+        else n.setAttribute(k, v === true ? '' : String(v));
+      }
+    }
+    add(n, kids);
+    return n;
+  }
+
+  function add(n, kids) {
+    for (const k of kids) {
+      if (k === null || k === undefined || k === false) continue;
+      if (Array.isArray(k)) add(n, k);
+      else if (k instanceof Node) n.appendChild(k);
+      else n.appendChild(document.createTextNode(String(k)));
+    }
+    return n;
+  }
+
+  function clear(n, ...kids) {
+    n.replaceChildren();
+    return add(n, kids);
+  }
+
+  function escapeHTML(s) {
+    return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  /** Same as linis.core.summarize.size_text: 1024-based, B without decimals, others 1 decimal. */
+  function size(n) {
+    if (n === null || n === undefined || isNaN(n)) return '—';
+    let v = Number(n);
+    for (const u of ['B', 'KB', 'MB', 'GB']) {
+      if (Math.abs(v) < 1024) return u === 'B' ? `${Math.round(v)} B` : `${v.toFixed(1)} ${u}`;
+      v /= 1024;
+    }
+    return `${v.toFixed(1)} TB`;
+  }
+
+  function sum(list, key = 'size') {
+    return (list || []).reduce((a, x) => a + (Number(x?.[key]) || 0), 0);
+  }
+
+  function plural(n, one, many) { return `${n} ${n === 1 ? one : (many || one + 's')}`; }
+
+  function ago(ts) {
+    if (!ts) return '—';
+    const s = Date.now() / 1000 - ts;
+    if (s < 90) return 'just now';
+    if (s < 3600) return `${Math.round(s / 60)} min ago`;
+    const d = new Date(ts * 1000), now = new Date();
+    if (d.toDateString() === now.toDateString()) return 'today';
+    const days = s / 86400;
+    if (days < 2) return 'yesterday';
+    if (days < 60) return `${Math.floor(days)} days ago`;
+    if (days < 730) return `${Math.floor(days / 30)} months ago`;
+    return `${Math.floor(days / 365)} years ago`;
+  }
+
+  function dateText(ts) {
+    if (!ts) return '';
+    return new Date(ts * 1000).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  }
+
+  function duration(sec) {
+    sec = Math.max(0, Math.round(sec));
+    const m = Math.floor(sec / 60), s = sec % 60;
+    return m ? `${m}:${String(s).padStart(2, '0')}` : `${s}s`;
+  }
+
+  function reasonsText(r) {
+    if (Array.isArray(r)) return r.map(String).join('; ');
+    return String(r ?? '');
+  }
+
+  const tick = () => new Promise(r => setTimeout(r, 0));
+
+  // ================================================================== icons (constant markup)
+  const SVG = (body, extra = '') =>
+    `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" ${extra}>${body}</svg>`;
+  const ICON = {
+    folder: SVG('<path d="M3 7.5A1.5 1.5 0 0 1 4.5 6H9l2 2h8.5A1.5 1.5 0 0 1 21 9.5v8a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z"/>'),
+    file: SVG('<path d="M14 3H7a1.5 1.5 0 0 0-1.5 1.5v15A1.5 1.5 0 0 0 7 21h10a1.5 1.5 0 0 0 1.5-1.5V7.5z"/><path d="M14 3v4.5h4.5"/>'),
+    lock: SVG('<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>'),
+    close: SVG('<path d="M6 6l12 12M18 6L6 18"/>'),
+    up: SVG('<path d="M12 19V5M5 12l7-7 7 7"/>'),
+    refresh: SVG('<path d="M20 11a8 8 0 0 0-14.3-4.9L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.3 4.9L20 16"/><path d="M20 20v-4h-4"/>'),
+    send: SVG('<path d="M5 12h13M13 6l6 6-6 6"/>'),
+    open: SVG('<path d="M14 4h6v6"/><path d="M20 4l-9 9"/><path d="M18 14v4.5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 4 18.5v-11A1.5 1.5 0 0 1 5.5 6H10"/>'),
+  };
+  const icon = (name, cls = '') => h('span', { class: `ico ${cls}`, html: ICON[name] });
+
+  // ================================================================== API bridge
+  function api() {
+    return window.pywebview && window.pywebview.api;
+  }
+
+  /** Raw call: returns the JSON or {error}. Never throws. */
+  async function callRaw(method, ...args) {
+    const a = api();
+    if (!a || typeof a[method] !== 'function') {
+      return { error: `Linis isn't ready yet (${method} is not available). Try again in a moment.` };
+    }
+    try {
+      const r = await a[method](...args);
+      return r ?? {};
+    } catch (e) {
+      return { error: `Something went wrong talking to Linis: ${e && e.message ? e.message : e}` };
+    }
+  }
+
+  /** Call and show {error} as a toast. Returns null on error. */
+  async function call(method, ...args) {
+    const r = await callRaw(method, ...args);
+    if (r && r.error) {
+      toast(String(r.error), 'error');
+      return null;
+    }
+    return r;
+  }
+
+  // ================================================================== toasts
+  function toast(text, kind = 'info', ms) {
+    const box = $('#toasts');
+    const t = h('div', { class: `toast ${kind}`, role: kind === 'error' ? 'alert' : 'status' },
+      h('div', { text }),
+      h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Dismiss', html: ICON.close, onclick: () => t.remove() }));
+    box.appendChild(t);
+    while (box.children.length > 5) box.firstChild.remove();
+    setTimeout(() => t.remove(), ms || (kind === 'error' ? 9000 : 5500));
+  }
+
+  // ================================================================== modal
+  const modalStack = [];
+
+  /**
+   * Open a dialog. Returns a controller:
+   *   body, setTitle(t), set(...nodes), buttons([{label, kind, onClick, disabled, left}]) -> [btn],
+   *   setBusy(bool), close(), closed (Promise)
+   */
+  function openModal({ title = '', wide = false, label } = {}) {
+    const id = 'm' + Math.random().toString(36).slice(2, 8);
+    const titleEl = h('h2', { id: id + '-t', text: title });
+    const closeBtn = h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close', html: ICON.close });
+    const stepsEl = h('ol', { class: 'steps', hidden: true, 'aria-label': 'Steps' });
+    const body = h('div', { class: 'modal-body', id: id + '-b' });
+    const foot = h('div', { class: 'modal-foot' });
+    const box = h('div', {
+      class: 'modal' + (wide ? ' wide' : ''), role: 'dialog', 'aria-modal': 'true',
+      'aria-labelledby': id + '-t', 'aria-describedby': id + '-b', 'aria-label': label,
+    }, h('div', { class: 'modal-head' }, titleEl, closeBtn), stepsEl, body, foot);
+    const back = h('div', { class: 'modal-backdrop' }, box);
+    const prevFocus = document.activeElement;
+    let busy = false, done = false, resolveClosed;
+    const closed = new Promise(r => { resolveClosed = r; });
+
+    const ctl = {
+      body, box, foot,
+      onClose: null,
+      get busy() { return busy; },
+      setTitle(t) { titleEl.textContent = t; },
+      steps(list, current) {
+        // list: [{label, skip}]
+        stepsEl.hidden = !list;
+        if (!list) return;
+        clear(stepsEl, list.map((s, i) => h('li', {
+          class: (i < current ? 'done' : i === current ? 'current' : '') + (s.skip ? ' skip' : ''),
+          'aria-current': i === current ? 'step' : false,
+        }, `${i + 1}. ${s.label}`)));
+      },
+      set(...nodes) {
+        clear(body, nodes);
+        body.scrollTop = 0;
+      },
+      buttons(list) {
+        const out = list.map(b => {
+          const btn = h('button', {
+            type: 'button', class: `btn ${b.kind || ''} ${b.left ? 'left' : ''}`, disabled: !!b.disabled,
+            onclick: () => { if (!btn.disabled) b.onClick && b.onClick(btn); },
+          }, b.label);
+          return btn;
+        });
+        clear(foot, out);
+        foot.hidden = out.length === 0;
+        setTimeout(() => { if (!done && !box.contains(document.activeElement)) ctl.focus(); }, 0);
+        return out;
+      },
+      setBusy(b) {
+        busy = !!b;
+        closeBtn.disabled = busy;
+        closeBtn.style.visibility = busy ? 'hidden' : '';
+        $$('button', foot).forEach(x => {
+          if (busy) { x.dataset.wasDisabled = x.disabled ? '1' : ''; x.disabled = true; }
+          else if ('wasDisabled' in x.dataset) { x.disabled = x.dataset.wasDisabled === '1'; delete x.dataset.wasDisabled; }
+        });
+      },
+      focus() {
+        // Never auto-focus the typed "delete" box or a danger button: the safe choice gets focus.
+        const order = ['[data-autofocus]', 'input[type="radio"]:checked:not([disabled])',
+          '.modal-foot .btn.primary:not([disabled])', '.modal-foot button:not(.danger):not([disabled])'];
+        let f = null;
+        for (const s of order) { f = box.querySelector(s); if (f) break; }
+        f = f || closeBtn;
+        f && f.focus();
+      },
+      close(value) {
+        if (done) return;
+        done = true;
+        back.remove();
+        const i = modalStack.indexOf(ctl);
+        if (i >= 0) modalStack.splice(i, 1);
+        if (prevFocus && document.contains(prevFocus)) prevFocus.focus();
+        ctl.onClose && ctl.onClose(value);
+        resolveClosed(value);
+      },
+      closed,
+    };
+
+    closeBtn.addEventListener('click', () => { if (!busy) ctl.close(); });
+    back.addEventListener('mousedown', e => { if (e.target === back && !busy) ctl.close(); });
+    $('#modals').appendChild(back);
+    modalStack.push(ctl);
+    setTimeout(() => ctl.focus(), 30);
+    return ctl;
+  }
+
+  function topModal() { return modalStack[modalStack.length - 1]; }
+
+  document.addEventListener('keydown', e => {
+    const m = topModal();
+    if (m) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        if (!m.busy) m.close();
+      } else if (e.key === 'Tab') {
+        const f = $$('button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select, [tabindex]:not([tabindex="-1"]), a[href]', m.box)
+          .filter(x => x.offsetParent !== null || x === document.activeElement);
+        if (!f.length) { e.preventDefault(); return; }
+        const first = f[0], last = f[f.length - 1];
+        if (!m.box.contains(document.activeElement)) { e.preventDefault(); first.focus(); }
+        else if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+        else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+      }
+      return;
+    }
+    if (e.key === 'Escape' && drawer.isOpen()) { e.preventDefault(); drawer.close(); return; }
+    // Ctrl+1..6 switches pages
+    if (e.ctrlKey && !e.altKey && !e.shiftKey && /^[1-6]$/.test(e.key)) {
+      e.preventDefault();
+      go(PAGE_ORDER[Number(e.key) - 1]);
+    }
+  });
+
+  /** Yes/No dialog. Resolves true/false. */
+  function confirmDialog({ title, message, detail, ok = 'OK', cancel = 'Cancel', danger = false, extra }) {
+    const m = openModal({ title });
+    m.set(
+      message ? h('p', { text: message }) : null,
+      detail ? h('p', { class: 'path', text: detail }) : null,
+      extra || null);
+    let answer = false;
+    m.buttons([
+      { label: cancel, onClick: () => m.close() },
+      { label: ok, kind: danger ? 'danger' : 'primary', onClick: () => { answer = true; m.close(); } },
+    ]);
+    return m.closed.then(() => answer);
+  }
+
+  /** A text input that must equal "delete". Returns {wrap, input}. onChange(isOk). */
+  function typedDelete(onChange, labelText = 'Type delete to confirm') {
+    const input = h('input', { type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: 'delete', 'aria-label': labelText });
+    input.addEventListener('input', () => onChange(input.value.trim().toLowerCase() === 'delete'));
+    const wrap = h('label', { class: 'typed' }, h('span', { text: labelText }), input);
+    return { wrap, input, ok: () => input.value.trim().toLowerCase() === 'delete' };
+  }
+
+  /** Permanently-delete dialog. Resolves "delete" (typed) or null. */
+  function typedDeleteDialog({ title, message, items, okLabel = 'Delete permanently' }) {
+    const m = openModal({ title });
+    let btns;
+    const td = typedDelete(okv => { btns[1].disabled = !okv; });
+    m.set(
+      h('p', { text: message }),
+      items || null,
+      h('div', { class: 'note red' }, h('strong', { text: 'This can\'t be undone. ' }), 'The files are gone for good, not moved anywhere.'),
+      td.wrap);
+    let answer = null;
+    btns = m.buttons([
+      { label: 'Cancel', onClick: () => m.close() },
+      { label: okLabel, kind: 'danger', disabled: true, onClick: () => { if (td.ok()) { answer = 'delete'; m.close(); } } },
+    ]);
+    td.input.addEventListener('keydown', e => { if (e.key === 'Enter' && td.ok()) { answer = 'delete'; m.close(); } });
+    setTimeout(() => td.input.focus(), 40);
+    return m.closed.then(() => answer);
+  }
+
+  function spinnerLine(text) {
+    return h('div', { class: 'loading', role: 'status' }, h('span', { class: 'spinner', 'aria-hidden': 'true' }), h('span', { text }));
+  }
+
+  function pathList(items, { cls = '', showSize = true, reasonKey = null, max = 400 } = {}) {
+    const list = h('ul', { class: `plist ${cls}` });
+    (items || []).slice(0, max).forEach(it => {
+      list.appendChild(h('li', { class: reasonKey ? 'dim' : '' },
+        h('span', { class: 'path', text: it.path ?? it.name ?? '' }),
+        showSize ? h('span', { class: 'num', text: size(it.size) }) : h('span'),
+        reasonKey && it[reasonKey] ? h('span', { class: 'why', text: String(it[reasonKey]) }) : null));
+    });
+    if ((items || []).length > max) list.appendChild(h('li', { class: 'dim' }, h('span', { class: 'muted', text: `…and ${items.length - max} more` }), h('span')));
+    return list;
+  }
+
+  // ================================================================== state + router
+  const state = {
+    page: 'overview',
+    version: '',
+    scanning: false,
+    scanStarted: 0,
+    overview: null,
+    storage: { report: null, folder: null, loading: false },
+    apps: { data: null, q: '', sort: 'total', dir: -1, selected: null },
+    clean: { items: null, filters: { high: true, medium: true, low: false } },
+    bin: { filter: null },
+    chatBusy: false,
+  };
+
+  const PAGE_ORDER = ['overview', 'storage', 'apps', 'clean', 'bin', 'chat'];
+  const PAGES = {
+    overview: { load: loadOverview },
+    storage: { load: loadStorage },
+    apps: { load: loadApps },
+    clean: { load: loadClean },
+    bin: { load: loadBin },
+    chat: { load: loadChat },
+  };
+
+  function go(page, params = {}) {
+    if (!PAGES[page]) return;
+    if (page !== 'apps') drawer.close();
+    state.page = page;
+    $$('.nav button').forEach(b => {
+      if (b.dataset.page === page) b.setAttribute('aria-current', 'page');
+      else b.removeAttribute('aria-current');
+    });
+    PAGE_ORDER.forEach(p => { $(`#page-${p}`).hidden = p !== page; });
+    $('#main').scrollTop = 0;
+    PAGES[page].load(params);
+  }
+
+  function pageHead(id, title, sub, ...right) {
+    return h('div', { class: 'page-head' },
+      h('div', {}, h('h1', { id, text: title }), sub ? h('div', { class: 'page-sub', text: sub }) : null),
+      h('div', { class: 'spacer' }),
+      ...right);
+  }
+
+  async function refreshBadges() {
+    const o = await callRaw('overview');
+    if (o && !o.error) {
+      state.overview = o;
+      setVersion(o.version);
+      const nb = $('#nav-ticked');
+      if (o.ticked && o.ticked.count) { nb.hidden = false; nb.textContent = o.ticked.count; nb.setAttribute('aria-label', `${o.ticked.count} ticked`); }
+      else nb.hidden = true;
+    }
+  }
+
+  function setVersion(v) {
+    if (!v) return;
+    state.version = v;
+    $('#version').textContent = 'v' + v;
+  }
+
+  // ================================================================== scan (shared)
+  let scanTimer = null;
+  async function runScan() {
+    if (state.scanning) return;
+    state.scanning = true;
+    state.scanStarted = Date.now();
+    $('#scan-live').classList.add('on');
+    updateScanUI();
+    scanTimer = setInterval(updateScanUI, 1000);
+    const r = await call('scan');
+    state.scanning = false;
+    clearInterval(scanTimer);
+    $('#scan-live').classList.remove('on');
+    if (r) {
+      toast(`Scan finished: ${Number(r.files || 0).toLocaleString()} files looked at in ${duration(r.seconds || 0)}. ` +
+        `${plural(r.suggestions || 0, 'suggestion')}.`, 'ok');
+    }
+    refreshBadges();
+    if (state.page === 'overview' || state.page === 'clean') PAGES[state.page].load({});
+    else updateScanUI();
+  }
+
+  function updateScanUI() {
+    $$('[data-scan-btn]').forEach(b => {
+      b.disabled = state.scanning;
+      clear(b, state.scanning ? [h('span', { class: 'spinner', 'aria-hidden': 'true' }), 'Scanning…'] : ['Scan now']);
+    });
+    $$('[data-scan-state]').forEach(s => {
+      if (state.scanning) {
+        clear(s, h('span', { class: 'spinner', 'aria-hidden': 'true' }),
+          h('span', { text: `Scanning your folders… ${duration((Date.now() - state.scanStarted) / 1000)} — this can take a few minutes. It only reads, nothing is changed.` }));
+      }
+    });
+  }
+
+  // ================================================================== OVERVIEW
+  async function loadOverview() {
+    const root = $('#page-overview');
+    if (!state.overview) clear(root, pageHead('h-overview', 'Overview'), spinnerLine('Looking at your laptop…'));
+    const o = await call('overview');
+    if (!o) {
+      if (!state.overview) clear(root, pageHead('h-overview', 'Overview'), h('div', { class: 'empty', text: 'Couldn\'t load the overview.' }),
+        h('div', { style: { textAlign: 'center' } }, h('button', { class: 'btn', type: 'button', onclick: () => loadOverview() }, 'Try again')));
+      return;
+    }
+    state.overview = o;
+    setVersion(o.version);
+    refreshBadgeFrom(o);
+    if (state.page !== 'overview') return;
+    renderOverview(o);
+  }
+
+  function refreshBadgeFrom(o) {
+    const nb = $('#nav-ticked');
+    if (o.ticked && o.ticked.count) { nb.hidden = false; nb.textContent = o.ticked.count; nb.setAttribute('aria-label', `${o.ticked.count} ticked`); }
+    else nb.hidden = true;
+  }
+
+  function renderOverview(o) {
+    const root = $('#page-overview');
+    const d = o.disk || {};
+    const pct = d.total ? Math.min(100, (d.used / d.total) * 100) : 0;
+    const sg = o.suggestions || {};
+    const allBytes = ['high', 'medium', 'low'].reduce((a, k) => a + (sg[k]?.bytes || 0), 0);
+    const tk = o.ticked || { count: 0, bytes: 0 };
+    const bin = o.bin || { linis_bytes: 0, batches: 0 };
+
+    const diskCard = h('div', { class: 'card disk' },
+      h('div', { class: 'row' },
+        h('div', { class: 'card-title', style: { margin: 0 }, text: `Drive ${d.drive || 'C:'}` }),
+        h('div', { class: 'muted num', text: d.total ? `${pct.toFixed(0)}% used` : '' })),
+      h('div', {
+        class: 'disk-bar' + (pct > 95 ? ' full' : pct > 85 ? ' high' : ''), role: 'meter',
+        'aria-label': `Drive ${d.drive || 'C:'} used`, 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': pct.toFixed(0),
+        'aria-valuetext': `${size(d.used)} used of ${size(d.total)}, ${size(d.free)} free`,
+      }, h('span', { style: { width: pct + '%' } })),
+      h('div', { class: 'disk-legend' },
+        h('span', {}, h('b', { text: size(d.free) }), ' free'),
+        h('span', {}, h('b', { text: size(d.used) }), ' used'),
+        h('span', {}, h('b', { text: size(d.total) }), ' total')));
+
+    const confLine = (k, label) => h('div', { class: 'conf-line' },
+      h('span', { class: `badge ${k}`, text: label }),
+      h('span', { class: 'muted', text: plural(sg[k]?.count || 0, 'file') }),
+      h('span', { class: 'num', text: size(sg[k]?.bytes || 0) }));
+
+    const canCard = h('div', { class: 'card' },
+      h('div', { class: 'card-title', text: 'Linis can clean' }),
+      h('div', { class: 'big', text: size(allBytes) }),
+      h('div', { class: 'conf-lines' }, confLine('high', 'proven'), confLine('medium', 'likely'), confLine('low', 'maybe')),
+      h('div', { style: { marginTop: '14px' } }, h('button', { class: 'btn small', type: 'button', onclick: () => go('clean') }, 'Review suggestions')));
+
+    const tickCard = h('div', { class: 'card' },
+      h('div', { class: 'card-title', text: 'Ticked to clean' }),
+      h('div', { class: 'big', text: size(tk.bytes) }),
+      h('div', { class: 'muted', text: plural(tk.count || 0, 'file') + ' ticked' }),
+      h('div', { class: 'toolbar', style: { marginTop: '14px' } },
+        h('button', { class: 'btn primary small', type: 'button', disabled: !tk.count, onclick: () => cleanFlow() }, 'Clean…'),
+        h('button', { class: 'btn small', type: 'button', onclick: () => go('clean') }, 'Choose files')));
+
+    const binCard = h('div', { class: 'card' },
+      h('div', { class: 'card-title', text: 'In Recycle Bin from Linis' }),
+      h('div', { class: 'big', text: size(bin.linis_bytes) }),
+      h('div', { class: 'muted', text: bin.batches ? `${plural(bin.batches, 'batch', 'batches')} — space comes back once they're emptied` : 'Nothing waiting' }),
+      h('div', { style: { marginTop: '14px' } }, h('button', { class: 'btn small', type: 'button', onclick: () => go('bin') }, 'Open Recycle Bin page')));
+
+    const ls = o.last_scan;
+    const scanCard = h('div', { class: 'card' },
+      h('div', { class: 'row' },
+        h('div', {},
+          h('div', { class: 'card-title', text: 'Last scan' }),
+          h('div', {}, ls ? h('span', { title: dateText(ls.when) }, h('b', { text: ago(ls.when) }), h('span', { class: 'muted', text: ` · ${Number(ls.files || 0).toLocaleString()} files looked at` }))
+            : h('span', { class: 'muted', text: 'Linis hasn\'t scanned your folders yet.' }))),
+        h('button', { class: 'btn primary', type: 'button', 'data-scan-btn': '', onclick: runScan }, 'Scan now')),
+      h('div', { class: 'scan-state', 'data-scan-state': '', 'aria-live': 'polite' }));
+
+    const appsList = h('ul', { class: 'list' }, (o.top_apps || []).map(a => h('li', {},
+      h('button', { class: 'list-row', type: 'button', onclick: () => go('apps', { open: a.name }), 'aria-label': `${a.name}, ${size(a.total)}. Open details` },
+        h('span', { class: 'name', text: a.name }),
+        h('span', { class: 'num', text: size(a.total) })))));
+    const foldersList = h('ul', { class: 'list' }, (o.top_folders || []).map(f => h('li', {},
+      h('button', { class: 'list-row', type: 'button', onclick: () => go('storage', { path: f.path }), 'aria-label': `${f.path}, ${size(f.size)}. Open folder` },
+        h('span', { style: { minWidth: 0 } }, h('span', { class: 'name', style: { display: 'block' } }, icon('folder', 'folder'), f.path),
+          f.hint ? h('span', { class: 'sub', style: { display: 'block' }, text: f.hint }) : null),
+        h('span', { class: 'num', text: size(f.size) })))));
+
+    clear(root,
+      pageHead('h-overview', 'Overview', 'A safe look at where your space goes. Nothing is deleted without you.'),
+      diskCard,
+      h('div', { class: 'grid cols-3' }, canCard, tickCard, binCard),
+      h('div', { style: { marginTop: '16px' } }, scanCard),
+      h('div', { class: 'grid cols-2 section' },
+        h('div', { class: 'card' }, h('div', { class: 'row' }, h('h2', { text: 'Biggest apps' }), h('button', { class: 'btn ghost small', type: 'button', onclick: () => go('apps') }, 'All apps')),
+          (o.top_apps || []).length ? appsList : h('div', { class: 'empty', text: 'Apps haven\'t been measured yet. Open the Apps page.' })),
+        h('div', { class: 'card' }, h('div', { class: 'row' }, h('h2', { text: 'Biggest folders' }), h('button', { class: 'btn ghost small', type: 'button', onclick: () => go('storage') }, 'Storage')),
+          (o.top_folders || []).length ? foldersList : h('div', { class: 'empty', text: 'No storage report yet. Open the Storage page.' }))));
+    updateScanUI();
+  }
+
+  // ================================================================== STORAGE
+  function sizeBar(n, max, estimated) {
+    const w = max > 0 ? Math.max(1, (n / max) * 100) : 0;
+    return h('div', { class: 'sizebar' },
+      h('div', { class: 'bar', 'aria-hidden': 'true' }, h('span', { style: { width: w + '%' } })),
+      h('span', { class: 'val', text: (estimated ? '~' : '') + size(n), title: estimated ? 'Estimated' : null }));
+  }
+
+  async function loadStorage(params = {}) {
+    if (params.path) return openFolder(params.path);
+    if (state.storage.folder && !params.report) return renderFolder(state.storage.folder);
+    if (state.storage.report && !params.refresh) return renderReport(state.storage.report);
+    const root = $('#page-storage');
+    clear(root, pageHead('h-storage', 'Storage'),
+      spinnerLine(params.refresh ? 'Measuring your folders… this can take a minute or two.' : 'Loading the storage report…'));
+    state.storage.loading = true;
+    const r = await call('storage_report', !!params.refresh);
+    state.storage.loading = false;
+    if (!r) {
+      clear(root, pageHead('h-storage', 'Storage'), h('div', { class: 'empty', text: 'Couldn\'t load the storage report.' }));
+      return;
+    }
+    state.storage.report = r;
+    state.storage.folder = null;
+    if (state.page === 'storage') renderReport(r);
+  }
+
+  function renderReport(r) {
+    const root = $('#page-storage');
+    const refreshBtn = h('button', { class: 'btn', type: 'button', onclick: () => loadStorage({ refresh: true, report: true }) }, h('span', { html: ICON.refresh, style: { display: 'inline-flex' } }), 'Measure again');
+    const sections = (r.sections || []).map(sec => {
+      const rows = sec.rows || [];
+      const max = Math.max(0, ...rows.map(x => x.size || 0));
+      return h('div', { class: 'section' },
+        h('div', { class: 'row', style: { display: 'flex', alignItems: 'baseline', gap: '10px', marginBottom: '10px' } },
+          h('h2', { text: sec.title }),
+          sec.total ? h('span', { class: 'muted num', text: size(sec.total) }) : null),
+        rows.length ? h('div', { class: 'table-wrap' }, h('table', {},
+          h('thead', {}, h('tr', {}, h('th', { text: 'Size', style: { width: '220px' } }), h('th', { text: 'Folder' }), h('th', { text: 'What it is' }))),
+          h('tbody', {}, rows.map(row => {
+            const tr = h('tr', { class: 'clickable' },
+              h('td', {}, sizeBar(row.size, max, row.estimated)),
+              h('td', { class: 'wrap' }, h('button', { class: 'link-btn', type: 'button', onclick: (e) => { e.stopPropagation(); openFolder(row.path); } }, icon('folder', 'folder'), row.path)),
+              h('td', { class: 'wrap muted', text: row.hint || '' }));
+            tr.addEventListener('click', () => openFolder(row.path));
+            return tr;
+          }))))
+          : h('div', { class: 'note', text: 'Nothing big here.' }));
+    });
+    clear(root,
+      pageHead('h-storage', 'Storage', r.created_at ? `Measured ${ago(r.created_at)}. Read-only: looking never changes anything.` : 'Read-only: looking never changes anything.', refreshBtn),
+      sections.length ? sections : h('div', { class: 'empty', text: 'No folders measured yet.' }));
+  }
+
+  async function openFolder(path) {
+    const root = $('#page-storage');
+    if (state.page !== 'storage') { go('storage', { path }); return; }
+    clear(root, pageHead('h-storage', 'Storage'), spinnerLine('Looking inside ' + path + '…'));
+    const r = await call('folder', path);
+    if (!r) {
+      if (state.storage.folder) renderFolder(state.storage.folder);
+      else if (state.storage.report) renderReport(state.storage.report);
+      else clear(root, pageHead('h-storage', 'Storage'), h('div', { class: 'empty', text: 'Couldn\'t open that folder.' }),
+        h('div', { style: { textAlign: 'center' } }, h('button', { class: 'btn', type: 'button', onclick: () => loadStorage({ report: true }) }, 'Back to the storage report')));
+      return;
+    }
+    state.storage.folder = r;
+    if (state.page === 'storage') renderFolder(r);
+  }
+
+  function crumbs(path) {
+    const nav = h('nav', { class: 'crumbs', 'aria-label': 'Folder path' });
+    nav.appendChild(h('button', { type: 'button', onclick: () => { state.storage.folder = null; loadStorage({ report: true }); } }, 'Storage report'));
+    const parts = String(path).split(/[\\/]+/).filter(Boolean);
+    let acc = '';
+    parts.forEach((p, i) => {
+      acc = i === 0 ? (/^[A-Za-z]:$/.test(p) ? p + '\\' : (String(path).startsWith('\\\\') ? '\\\\' + p : p)) : (acc.endsWith('\\') ? acc + p : acc + '\\' + p);
+      const target = acc;
+      nav.appendChild(h('span', { class: 'sep', 'aria-hidden': 'true', text: '›' }));
+      nav.appendChild(h('button', { type: 'button', 'aria-current': i === parts.length - 1 ? 'location' : false, onclick: () => openFolder(target) }, p));
+    });
+    return nav;
+  }
+
+  function canCleanCell(v) {
+    if (v === true) return h('span', { class: 'ok', text: 'Yes' });
+    if (v === false || v === null || v === undefined || v === '') return h('span', { class: 'muted', text: '—' });
+    const s = String(v);
+    const cls = /^yes/i.test(s) ? 'ok' : /^(maybe|some|partly|ask)/i.test(s) ? 'warn' : 'muted';
+    return h('span', { class: cls, text: s });
+  }
+
+  function renderFolder(f) {
+    const root = $('#page-storage');
+    const items = f.items || [];
+    const max = Math.max(0, ...items.map(i => i.size || 0));
+    const head = h('div', { class: 'folder-head' },
+      h('button', { class: 'btn', type: 'button', disabled: !f.parent, onclick: () => f.parent && openFolder(f.parent), 'aria-label': 'Up one folder' },
+        h('span', { html: ICON.up, style: { display: 'inline-flex' } }), 'Up'),
+      crumbs(f.path),
+      h('div', { style: { flex: 1 } }),
+      h('button', { class: 'btn small', type: 'button', onclick: () => call('open_target', f.path) }, h('span', { html: ICON.open, style: { display: 'inline-flex' } }), 'Open in Explorer'));
+    const table = items.length ? h('div', { class: 'table-wrap' }, h('table', {},
+      h('thead', {}, h('tr', {},
+        h('th', { text: 'Size', style: { width: '180px' } }), h('th', { text: 'Name' }), h('th', { text: 'What\'s inside' }), h('th', { text: 'Can Linis clean it?' }))),
+      h('tbody', {}, items.map(it => {
+        const tr = h('tr', { class: it.is_dir ? 'clickable' : '' },
+          h('td', {}, sizeBar(it.size, max, it.estimated)),
+          h('td', { class: 'wrap name-col' }, it.is_dir
+            ? h('button', { class: 'link-btn', type: 'button', onclick: (e) => { e.stopPropagation(); openFolder(it.path); }, 'aria-label': `Open folder ${it.name}` }, icon('folder', 'folder'), it.name)
+            : h('span', {}, icon('file'), it.name)),
+          h('td', { class: 'wrap muted', text: it.summary || '' }),
+          h('td', { class: 'wrap' }, canCleanCell(it.can_clean)));
+        if (it.is_dir) tr.addEventListener('click', () => openFolder(it.path));
+        return tr;
+      })))) : h('div', { class: 'empty', text: 'This folder is empty.' });
+    clear(root,
+      pageHead('h-storage', 'Storage', `${size(f.size)} in this folder. Read-only.`),
+      head,
+      f.summary ? h('p', { class: 'folder-summary', text: f.summary }) : null,
+      table);
+  }
+
+  // ================================================================== APPS
+  const APP_COLS = [
+    { key: 'total', label: 'Total', num: true },
+    { key: 'name', label: 'App' },
+    { key: 'program', label: 'Program', num: true },
+    { key: 'data', label: 'Cache / data', num: true },
+    { key: 'last_active', label: 'Last active', num: true },
+    { key: 'hint', label: 'Notes' },
+  ];
+
+  async function loadApps(params = {}) {
+    const root = $('#page-apps');
+    if (!state.apps.data || params.refresh) {
+      clear(root, pageHead('h-apps', 'Apps'), spinnerLine(params.refresh ? 'Measuring every app… this can take a minute.' : 'Loading your apps…'));
+      const r = await call('apps_list', !!params.refresh);
+      if (!r) {
+        clear(root, pageHead('h-apps', 'Apps'), h('div', { class: 'empty', text: 'Couldn\'t load the app list.' }),
+          h('div', { style: { textAlign: 'center' } }, h('button', { class: 'btn', type: 'button', onclick: () => loadApps({ refresh: false }) }, 'Try again')));
+        return;
+      }
+      state.apps.data = r;
+    } else if (params.keepDrawer) {
+      const r = await callRaw('apps_list', false);
+      if (r && !r.error) state.apps.data = r;
+    }
+    if (state.page !== 'apps') return;
+    renderApps();
+    if (params.open) openAppDetail(params.open);
+    else if (params.keepDrawer && state.apps.selected && drawer.isOpen()) openAppDetail(state.apps.selected);
+  }
+
+  function renderApps() {
+    const root = $('#page-apps');
+    const d = state.apps.data;
+    const search = h('input', {
+      type: 'search', class: 'search', placeholder: 'Search apps', value: state.apps.q, 'aria-label': 'Search apps',
+    });
+    const tbody = h('tbody');
+    const thead = h('thead');
+    const count = h('span', { class: 'muted small', 'aria-live': 'polite' });
+    search.addEventListener('input', () => { state.apps.q = search.value; fill(); });
+
+    function fill() {
+      const q = state.apps.q.trim().toLowerCase();
+      let list = (d.apps || []).filter(a => !q || `${a.name} ${a.publisher || ''} ${a.hint || ''}`.toLowerCase().includes(q));
+      const k = state.apps.sort, dir = state.apps.dir;
+      list = list.slice().sort((a, b) => {
+        let x = a[k], y = b[k];
+        if (k === 'name' || k === 'hint') { x = String(x || '').toLowerCase(); y = String(y || '').toLowerCase(); return x < y ? -dir : x > y ? dir : 0; }
+        return ((Number(x) || 0) - (Number(y) || 0)) * dir;
+      });
+      clear(thead, h('tr', {}, APP_COLS.map(c => {
+        const active = state.apps.sort === c.key;
+        return h('th', { class: c.num ? 'num' : '', 'aria-sort': active ? (state.apps.dir > 0 ? 'ascending' : 'descending') : 'none' },
+          h('button', {
+            class: 'sort', type: 'button', onclick: () => {
+              if (state.apps.sort === c.key) state.apps.dir = -state.apps.dir;
+              else { state.apps.sort = c.key; state.apps.dir = (c.key === 'name' || c.key === 'hint') ? 1 : -1; }
+              fill();
+            },
+          }, c.label, active ? (state.apps.dir > 0 ? ' ▲' : ' ▼') : ''));
+      })));
+      clear(tbody, list.map(a => {
+        const tr = h('tr', { class: 'clickable' + (state.apps.selected === a.name ? ' selected' : ''), 'data-name': a.name },
+          h('td', { class: 'num', text: size(a.total) }),
+          h('td', { class: 'wrap' },
+            h('button', { class: 'link-btn', type: 'button', onclick: (e) => { e.stopPropagation(); openAppDetail(a.name); } }, a.name),
+            a.protected ? [' ', h('span', { class: 'badge lock', title: a.protected, 'aria-label': `Protected: ${a.protected}`, tabindex: '0' }, h('span', { html: ICON.lock, style: { display: 'inline-flex' } }), 'protected')] : null,
+            a.publisher ? h('span', { class: 'sub', text: a.publisher + (a.version ? ` · ${a.version}` : '') }) : null),
+          h('td', { class: 'num', text: size(a.program) }),
+          h('td', { class: 'num', text: size(a.data) }),
+          h('td', { class: 'num', text: ago(a.last_active), title: dateText(a.last_active) || null }),
+          h('td', { class: 'wrap muted small', text: a.hint || '' }));
+        tr.addEventListener('click', () => openAppDetail(a.name));
+        return tr;
+      }));
+      count.textContent = q ? `${list.length} of ${(d.apps || []).length} apps` : `${(d.apps || []).length} apps`;
+    }
+
+    clear(root,
+      pageHead('h-apps', 'Apps', `${size(d.total)} across your apps${d.measured_at ? ` · measured ${ago(d.measured_at)}` : ''}`,
+        h('button', { class: 'btn', type: 'button', onclick: () => loadApps({ refresh: true }) }, h('span', { html: ICON.refresh, style: { display: 'inline-flex' } }), 'Measure again')),
+      h('div', { class: 'toolbar', style: { marginBottom: '12px' } }, search, count),
+      h('div', { class: 'table-wrap' }, h('table', {}, thead, tbody)));
+    fill();
+  }
+
+  const drawer = (() => {
+    const el = () => $('#app-drawer');
+    const back = () => $('#drawer-backdrop');
+    let returnFocus = null;
+    return {
+      isOpen: () => el().classList.contains('open'),
+      open() {
+        if (!this.isOpen()) returnFocus = document.activeElement;
+        el().classList.add('open'); back().classList.add('open');
+      },
+      close() {
+        if (!el().classList.contains('open')) return;
+        el().classList.remove('open'); back().classList.remove('open');
+        state.apps.selected = null;
+        $$('#page-apps tr.selected').forEach(r => r.classList.remove('selected'));
+        if (returnFocus && document.contains(returnFocus)) returnFocus.focus();
+      },
+    };
+  })();
+
+  async function openAppDetail(name) {
+    state.apps.selected = name;
+    $$('#page-apps tbody tr').forEach(r => r.classList.toggle('selected', r.dataset.name === name));
+    const el = $('#app-drawer');
+    const closeBtn = h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close details', html: ICON.close, onclick: () => drawer.close() });
+    clear(el, h('div', { class: 'drawer-head' }, h('h2', { id: 'drawer-title', text: name }), closeBtn),
+      h('div', { class: 'drawer-body' }, spinnerLine('Working out what belongs to this app…')));
+    drawer.open();
+    closeBtn.focus();
+    const p = await call('app_plan', name);
+    if (state.apps.selected !== name) return;
+    if (!p) {
+      clear($('.drawer-body', el), h('div', { class: 'note red', text: 'Couldn\'t load this app\'s details.' }));
+      return;
+    }
+    renderAppDetail(p);
+  }
+
+  function renderAppDetail(p) {
+    const el = $('#app-drawer');
+    const workBytes = sum(p.work);
+    const closeBtn = h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close details', html: ICON.close, onclick: () => drawer.close() });
+    const body = h('div', { class: 'drawer-body' },
+      p.protected ? h('div', { class: 'note amber', style: { marginBottom: '14px' } }, h('strong', { text: 'Protected. ' }), String(p.protected).replace(/^./, c => c.toUpperCase())) : null,
+      h('dl', { class: 'kv' },
+        h('dt', { text: 'Total' }), h('dd', {}, h('b', { text: size(p.total) })),
+        h('dt', { text: 'Program' }), h('dd', { text: size(p.program) }),
+        h('dt', { text: 'Cache / data' }), h('dd', { text: size(p.data) }),
+        h('dt', { text: 'Cache Linis can clear' }), h('dd', { text: size(p.cache_total) }),
+        p.install_location ? [h('dt', { text: 'Installed in' }), h('dd', { class: 'path', text: p.install_location })] : null,
+        p.hint ? [h('dt', { text: 'Notes' }), h('dd', { class: 'muted', text: p.hint })] : null),
+      (p.running || []).length ? h('div', { class: 'note amber', style: { marginBottom: '12px' } },
+        h('strong', { text: 'Running now: ' }), p.running.join(', '), '. Close it before clearing its cache or removing leftovers.') : null,
+      (p.work || []).length ? [
+        h('div', { class: 'sub-h warn', text: `Your own work inside (${size(workBytes)})` }),
+        h('p', { class: 'small warn', text: 'These look like files you made. "Remove app but keep your work" leaves them alone.' }),
+        pathList(p.work, { cls: 'amber' })] : null,
+      h('div', { class: 'sub-h', text: 'Where it lives' }),
+      (p.targets || []).some(t => t.ok) ? pathList(p.targets.filter(t => t.ok))
+        : h('p', { class: 'muted small', text: 'No folders found.' }),
+      (p.targets || []).some(t => !t.ok) ? [
+        h('div', { class: 'sub-h', text: 'Linis will not touch' }),
+        pathList(p.targets.filter(t => !t.ok), { reasonKey: 'reason' })] : null,
+      (p.cache || []).length ? [
+        h('div', { class: 'sub-h', text: `Cache (${size(p.cache_total)})` }),
+        pathList(p.cache.filter(c => c.ok)),
+        p.cache.some(c => !c.ok) ? pathList(p.cache.filter(c => !c.ok), { reasonKey: 'reason' }) : null] : null);
+
+    const removeWhy = p.can_uninstall ? null : (p.protected || p.hint || 'Linis can\'t uninstall this app.');
+    const foot = h('div', { class: 'drawer-foot' },
+      h('button', { class: 'btn danger', type: 'button', disabled: !p.can_uninstall, onclick: () => openRemovalWizard(p.name),
+        'aria-describedby': removeWhy ? 'remove-why' : null }, 'Remove app…'),
+      h('button', { class: 'btn', type: 'button', disabled: !(p.cache_total > 0), onclick: () => openRemovalWizard(p.name, 'cache') }, 'Clear cache…'),
+      removeWhy ? h('div', { class: 'disabled-why', id: 'remove-why', text: 'Can\'t remove: ' + removeWhy }) : null,
+      !(p.cache_total > 0) ? h('div', { class: 'disabled-why', text: 'No cache to clear.' }) : null);
+    clear(el, h('div', { class: 'drawer-head' }, h('h2', { id: 'drawer-title', text: p.name }), closeBtn), body, foot);
+  }
+
+  // ================================================================== REMOVAL WIZARD
+  /**
+   * Step by step; never skips a step.
+   *   1 Choose → 2 Uninstall (not for cache) → 3 Leftovers preview → 4 Recycle Bin → 5 Done
+   */
+  async function openRemovalWizard(name, preMode) {
+    const m = openModal({ title: `Remove ${name}`, wide: true });
+    let changed = false;
+    m.onClose = () => { if (changed) afterChange(); };
+    m.set(spinnerLine('Loading…'));
+    m.buttons([{ label: 'Cancel', onClick: () => m.close() }]);
+    m.setBusy(true);
+    const plan = await call('app_plan', name);
+    m.setBusy(false);
+    if (!plan) { m.close(); return; }
+    const app = plan.name || name;
+    m.setTitle(preMode === 'cache' ? `Clear ${app}'s cache` : `Remove ${app}`);
+    const workBytes = sum(plan.work);
+    const hasWork = (plan.work || []).length > 0;
+    let mode = preMode === 'cache' ? 'cache' : (plan.can_uninstall ? 'all' : (plan.cache_total > 0 ? 'cache' : null));
+
+    const STEPS = () => [
+      { label: 'Choose' },
+      { label: 'Uninstall', skip: mode === 'cache' },
+      { label: 'Leftovers' },
+      { label: 'Recycle Bin' },
+      { label: 'Done' },
+    ];
+    const at = i => m.steps(STEPS(), i);
+
+    // ---- step 1: choose
+    function step1() {
+      at(0);
+      const opts = [];
+      let cont = null;
+      const opt = (value, title, amount, desc, { disabled = false, warn = null } = {}) => {
+        const input = h('input', { type: 'radio', name: 'rm-mode', value, checked: mode === value, disabled });
+        input.addEventListener('change', () => { mode = value; if (cont) cont.disabled = !mode; at(0); });
+        const lab = h('label', { class: disabled ? 'disabled' : '' }, input,
+          h('span', { class: 't' }, title, amount != null ? h('span', { class: 'num', text: size(amount) }) : null),
+          desc ? h('span', { class: 'd', text: desc }) : null,
+          warn ? h('span', { class: 'd warn', text: warn }) : null);
+        opts.push(lab);
+      };
+      const workText = hasWork ? (plan.work.length === 1 ? size(workBytes) : `${plan.work.length} items, ${size(workBytes)}`) : '';
+      opt('all', 'Remove the app and ALL its data', plan.total,
+        plan.can_uninstall ? 'Runs the app\'s own uninstaller, then moves what it leaves behind to the Recycle Bin.' : ('Not possible: ' + (plan.protected || plan.hint || 'Linis can\'t uninstall this app.')),
+        { disabled: !plan.can_uninstall, warn: hasWork && plan.can_uninstall ? `Including your work: ${workText}` : null });
+      if (hasWork) {
+        opt('keep_work', 'Remove the app but KEEP your work', Math.max(0, (plan.total || 0) - workBytes),
+          `Your own files (${size(workBytes)}) stay exactly where they are.`, { disabled: !plan.can_uninstall });
+      }
+      opt('cache', 'Only clear its cache', plan.cache_total,
+        plan.cache_total > 0 ? 'The app stays installed. It rebuilds its cache as needed.' : 'There is no cache to clear.',
+        { disabled: !(plan.cache_total > 0) });
+      if (mode && opts.every(l => l.classList.contains('disabled') || $('input', l).value !== mode)) mode = null;
+
+      m.set(
+        h('fieldset', { style: { border: 0, padding: 0, margin: 0 } },
+          h('legend', { class: 'sr-only', text: 'What should Linis do?' }),
+          h('p', { text: 'What should Linis do?' }),
+          h('div', { class: 'choice' }, opts)),
+        (plan.running || []).length ? h('div', { class: 'note amber' }, h('strong', { text: 'Running now: ' }), plan.running.join(', '), '. Close it first.') : null,
+        h('div', { class: 'note' }, 'Uninstalling can\'t be undone with Undo. Leftovers go to the Recycle Bin first.'));
+      [, cont] = m.buttons([
+        { label: 'Cancel', onClick: () => m.close() },
+        { label: 'Continue', kind: 'primary', disabled: !mode, onClick: () => { if (mode === 'cache') step3(); else step2(); } },
+      ]);
+    }
+
+    // ---- step 2: uninstall
+    function step2() {
+      at(1);
+      m.set(
+        h('p', {}, 'Windows will open ', h('b', { text: app }), '\'s own uninstaller — click through it.'),
+        h('p', { class: 'muted', text: 'Linis waits until Windows no longer lists the app (up to 5 minutes). Only then does it look at the leftovers.' }),
+        hasWork && mode === 'keep_work' ? h('div', { class: 'note green', text: `Your work (${size(workBytes)}) will be kept.` }) : null,
+        h('div', { class: 'note' }, 'Uninstalling can\'t be undone with Undo.'));
+      m.buttons([
+        { label: 'Back', left: true, onClick: () => step1() },
+        { label: 'Cancel', onClick: () => m.close() },
+        { label: 'Start uninstaller', kind: 'primary', onClick: startUninstall },
+      ]);
+    }
+
+    async function startUninstall() {
+      m.set(h('div', { class: 'wait', role: 'status' },
+        h('span', { class: 'spinner big', 'aria-hidden': 'true' }),
+        h('div', {}, h('b', { text: 'Waiting for the uninstaller… (up to 5 minutes)' })),
+        h('div', { class: 'muted', text: `Click through ${app}'s uninstaller window. It may be behind this one.` })));
+      m.buttons([]);
+      m.setBusy(true);
+      const r = await call('app_uninstall', app);
+      m.setBusy(false);
+      changed = true;
+      if (!r) {
+        stopped('The uninstaller didn\'t run.', 'Nothing was deleted.');
+        return;
+      }
+      if (r.gone) {
+        at(1);
+        m.set(h('div', { class: 'note green' }, h('strong', { text: `${app} is uninstalled. ` }), r.message || ''),
+          h('p', { style: { marginTop: '12px' }, text: 'Next, Linis shows you what it left behind before anything is moved.' }));
+        m.buttons([
+          { label: 'Cancel', onClick: () => m.close() },
+          { label: 'Continue', kind: 'primary', onClick: () => step3() },
+        ]);
+        return;
+      }
+      if (!r.started) {
+        stopped(r.message || 'The uninstaller didn\'t start.', 'Nothing was deleted.');
+        return;
+      }
+      stillInstalled(r.message);
+    }
+
+    function stillInstalled(message) {
+      at(1);
+      m.set(h('h3', { class: 'warn', text: 'Still installed', style: { marginBottom: '8px' } }),
+        message ? h('p', { text: message }) : null,
+        h('p', { class: 'muted', text: 'If the uninstaller is still open, finish it first. If you cancelled it, that\'s fine — nothing else was deleted.' }));
+      m.buttons([
+        { label: 'Cancel', onClick: () => m.close() },
+        {
+          label: 'I closed the uninstaller — check again', kind: 'primary', onClick: async () => {
+            m.setBusy(true);
+            m.set(spinnerLine('Checking…'));
+            const r = await call('app_is_installed', app);
+            m.setBusy(false);
+            if (!r) { stillInstalled(message); return; }
+            if (r.installed) stopped(`${app} is still installed, so Linis stopped here.`, 'Nothing else was deleted.');
+            else step3();
+          },
+        },
+      ]);
+    }
+
+    function stopped(title, line) {
+      m.steps(null);
+      m.set(h('div', { class: 'note amber' }, h('strong', { text: title + ' ' }), line));
+      m.buttons([{ label: 'Close', kind: 'primary', onClick: () => m.close() }]);
+    }
+
+    // ---- step 3: leftovers preview
+    async function step3() {
+      at(2);
+      m.set(spinnerLine(mode === 'cache' ? 'Finding the cache…' : 'Finding what was left behind…'));
+      m.buttons([]);
+      m.setBusy(true);
+      const lo = await call('leftovers', app, mode);
+      m.setBusy(false);
+      if (!lo) {
+        m.set(h('div', { class: 'note amber' }, h('strong', { text: 'Couldn\'t preview the leftovers. ' }), 'Nothing was deleted.'));
+        m.buttons([
+          { label: 'Close', onClick: () => m.close() },
+          { label: 'Try again', kind: 'primary', onClick: () => step3() },
+        ]);
+        return;
+      }
+      const items = lo.items || [], tooBig = lo.too_big || [], kept = lo.kept || [];
+      if ((lo.running || []).length) {
+        m.set(h('div', { class: 'note amber' }, h('strong', { text: 'Close these programs first: ' }), lo.running.join(', ')),
+          h('p', { class: 'muted', style: { marginTop: '10px' }, text: 'Linis never moves files a running program is using. Nothing was moved.' }));
+        m.buttons([
+          { label: 'Cancel', onClick: () => m.close() },
+          { label: 'Check again', kind: 'primary', onClick: () => step3() },
+        ]);
+        return;
+      }
+      if (!items.length) {
+        m.set(h('div', { class: 'note green' }, h('strong', { text: 'Nothing left behind. ' }), mode === 'cache' ? 'There is no cache to clear right now.' : `${app} left nothing Linis can find.`),
+          kept.length ? [h('div', { class: 'sub-h', text: 'Kept' }), pathList(kept, { showSize: false, reasonKey: 'reason' })] : null);
+        m.buttons([{ label: 'Done', kind: 'primary', onClick: () => summary(null, null) }]);
+        return;
+      }
+      const tooBigSet = new Set(tooBig.map(t => t.path));
+      const binItems = items.filter(i => !tooBigSet.has(i.path));
+      const binBytes = sum(binItems), tooBigBytes = sum(tooBig);
+      let typedOk = false;
+      let moveBtn;
+      const moveLabel = () => {
+        const n = binItems.length + (typedOk ? tooBig.length : 0);
+        return binItems.length ? `Move ${plural(binItems.length, 'item')} (${size(binBytes)}) to the Recycle Bin` + (typedOk && tooBig.length ? ` + delete ${tooBig.length}` : '')
+          : (typedOk ? `Delete ${plural(n, 'item')} permanently` : 'Move to Recycle Bin');
+      };
+      const td = tooBig.length ? typedDelete(v => {
+        typedOk = v;
+        moveBtn.textContent = moveLabel();
+        moveBtn.disabled = !(binItems.length || typedOk);
+        moveBtn.className = 'btn ' + (typedOk ? 'danger' : 'primary');
+      }, 'Type delete to include them (otherwise they are skipped)') : null;
+
+      m.set(
+        h('p', {}, mode === 'cache' ? 'This is the cache Linis found. ' : `This is what ${app} left behind. `, 'Nothing has been moved yet.'),
+        binItems.length ? [h('div', { class: 'sub-h', text: `To the Recycle Bin — ${plural(binItems.length, 'item')}` }), h('div', { class: 'scroll' }, pathList(binItems))] : null,
+        binItems.length ? h('div', { class: 'total-line' }, h('span', { text: 'Total to the Recycle Bin' }), h('span', { text: size(binBytes) })) : null,
+        kept.length ? [h('div', { class: 'sub-h', text: 'Kept (Linis won\'t touch these)' }), h('div', { class: 'scroll' }, pathList(kept, { showSize: false, reasonKey: 'reason' }))] : null,
+        lo.evict_bytes > 0 ? h('div', { class: 'note amber', style: { marginTop: '12px' } },
+          h('strong', { text: 'Your Recycle Bin is nearly full. ' }),
+          `To make room, Windows may permanently remove about ${size(lo.evict_bytes)} of the oldest things already in it.`) : null,
+        lo.bin_off ? h('div', { class: 'note red', style: { marginTop: '12px' } },
+          h('strong', { text: 'The Recycle Bin is turned off for this drive. ' }), 'Anything removed here would be deleted permanently.') : null,
+        tooBig.length ? h('div', { class: 'note red', style: { marginTop: '12px' } },
+          h('strong', { text: `Too big for the Recycle Bin — this part would be deleted permanently (${size(tooBigBytes)})` }),
+          h('div', { class: 'scroll', style: { margin: '8px 0' } }, pathList(tooBig, { cls: 'red' })),
+          h('div', { text: 'This can\'t be undone. Leave the box empty to skip these.' }),
+          td.wrap) : null,
+        h('p', { class: 'muted small', style: { marginTop: '12px' }, text: 'Linis checks everything again just before moving.' }));
+      [, moveBtn] = m.buttons([
+        { label: 'Cancel', onClick: () => m.close() },
+        { label: moveLabel(), kind: 'primary', disabled: !binItems.length, onClick: () => doMove(typedOk ? 'delete' : '') },
+      ]);
+    }
+
+    async function doMove(confirmWord) {
+      at(3);
+      m.set(h('div', { class: 'wait', role: 'status' }, h('span', { class: 'spinner big', 'aria-hidden': 'true' }),
+        h('b', { text: 'Moving to the Recycle Bin…' })));
+      m.buttons([]);
+      m.setBusy(true);
+      const res = await call('move_leftovers', app, mode, confirmWord);
+      m.setBusy(false);
+      if (!res) {
+        m.set(h('div', { class: 'note amber' }, h('strong', { text: 'Nothing was moved. ' }), 'See the message in the corner.'));
+        m.buttons([{ label: 'Close', onClick: () => m.close() }, { label: 'Look again', kind: 'primary', onClick: () => step3() }]);
+        return;
+      }
+      changed = true;
+      step4(res);
+    }
+
+    // ---- step 4: results + purge offer
+    function step4(res) {
+      at(3);
+      const moved = res.moved || [], perm = res.permanent || [], skipped = res.skipped || [];
+      const movedBytes = res.moved_bytes ?? sum(moved);
+      const parts = [
+        moved.length ? [h('div', { class: 'sub-h ok', text: `Moved to the Recycle Bin — ${plural(moved.length, 'item')}, ${size(movedBytes)}` }), h('div', { class: 'scroll' }, pathList(moved))] : null,
+        perm.length ? [h('div', { class: 'sub-h bad', text: `Deleted permanently — ${plural(perm.length, 'item')}, ${size(sum(perm))}` }), h('div', { class: 'scroll' }, pathList(perm, { cls: 'red' }))] : null,
+        skipped.length ? [h('div', { class: 'sub-h', text: `Skipped — ${plural(skipped.length, 'item')}` }), h('div', { class: 'scroll' }, pathList(skipped, { showSize: false, reasonKey: 'reason' }))] : null,
+      ];
+      if (!moved.length || !res.batch_id) {
+        m.set(parts, !moved.length && !perm.length ? h('div', { class: 'note', text: 'Nothing was moved.' }) : null);
+        m.buttons([{ label: 'Continue', kind: 'primary', onClick: () => summary(res, null) }]);
+        return;
+      }
+      let delBtn;
+      const td = typedDelete(v => { delBtn.disabled = !v; }, 'Type delete to confirm');
+      m.set(parts,
+        h('div', { class: 'note amber', style: { marginTop: '14px' } },
+          h('p', {}, 'Your disk space won\'t come back until they\'re gone from the Recycle Bin. ',
+            h('b', { text: `Permanently delete these ${size(movedBytes)} now?` }), ' This can\'t be undone.'),
+          td.wrap));
+      [, delBtn] = m.buttons([
+        { label: 'Keep in Recycle Bin', onClick: () => summary(res, null) },
+        {
+          label: 'Delete permanently', kind: 'danger', disabled: true, onClick: async () => {
+            if (!td.ok()) return;
+            m.set(h('div', { class: 'wait', role: 'status' }, h('span', { class: 'spinner big', 'aria-hidden': 'true' }), h('b', { text: 'Deleting permanently…' })));
+            m.buttons([]);
+            m.setBusy(true);
+            const pr = await call('bin_purge', res.batch_id, 'delete');
+            m.setBusy(false);
+            summary(res, pr || { failed: ['purge'], bytes_freed: 0, _error: true });
+          },
+        },
+      ]);
+    }
+
+    // ---- step 5: summary
+    function summary(res, purge) {
+      at(4);
+      const fromMove = res ? Math.max(0, (res.free_after || 0) - (res.free_before || 0)) : 0;
+      const fromPurge = purge && !purge._error ? (purge.bytes_freed || 0) : 0;
+      const freed = fromMove + fromPurge;
+      const movedBytes = res ? (res.moved_bytes ?? sum(res.moved)) : 0;
+      const kept = res && res.batch_id && movedBytes > 0 && (!purge || purge._error);
+      const failed = purge && (purge.failed || []).length;
+      m.set(
+        h('div', { class: 'result-big', text: `${size(freed)} freed${kept && freed === 0 ? ' yet' : ''}` }),
+        kept ? h('p', {}, freed === 0 ? `0 B freed yet — ${size(movedBytes)} is in the Recycle Bin.` : `${size(movedBytes)} is still in the Recycle Bin.`,
+          ' Empty it from the Recycle Bin page when you\'re sure.') : null,
+        purge && !purge._error ? h('p', { class: 'muted', text: `Permanently deleted ${plural((purge.purged || []).length, 'item')}.` + ((purge.missing || []).length ? ` ${purge.missing.length} were already gone.` : '') }) : null,
+        failed ? h('div', { class: 'note amber', text: purge._error ? 'Linis couldn\'t delete them from the Recycle Bin. They are still there.' : `${failed} couldn't be deleted and stay in the Recycle Bin.` }) : null,
+        !res ? h('p', { class: 'muted', text: 'Nothing was moved.' }) : null);
+      m.buttons([
+        kept ? { label: 'Open Recycle Bin page', onClick: () => { m.close(); go('bin'); } } : null,
+        { label: 'Done', kind: 'primary', onClick: () => m.close() },
+      ].filter(Boolean));
+    }
+
+    step1();
+  }
+
+  function afterChange() {
+    state.apps.data = null;
+    state.overview = null;
+    refreshBadges();
+    if (state.page === 'apps') { drawer.close(); loadApps({}); }
+    else if (state.page === 'overview' || state.page === 'bin' || state.page === 'clean') PAGES[state.page].load({});
+  }
+
+  // ================================================================== marking (shared by Clean + Assistant)
+  function overrideDialog(o) {
+    const ev = Array.isArray(o.evidence) ? o.evidence : (o.evidence ? [String(o.evidence)] : []);
+    const m = openModal({ title: `Look before ticking ${o.name || 'this file'}` });
+    m.set(
+      h('p', { text: 'Linis would normally leave this file alone. Here is why:' }),
+      h('ul', { class: 'plist amber' }, ev.map(e => h('li', {}, h('span', { text: e }), h('span')))),
+      h('p', { class: 'muted small', style: { marginTop: '12px' }, text: 'Ticking only adds it to the list. Nothing is moved until you press Clean, and Undo can bring it back.' }));
+    let answer = false;
+    m.buttons([
+      { label: 'Keep it', kind: 'primary', onClick: () => m.close() },
+      { label: 'Tick anyway', onClick: () => { answer = true; m.close(); } },
+    ]);
+    return m.closed.then(() => answer);
+  }
+
+  /** Show refused/warnings, run override dialogs. Returns set of ids that ended up marked. */
+  async function handleMarkResult(r, depth = 0) {
+    const marked = new Set(r.marked || []);
+    for (const x of r.refused || []) toast(`Linis won't tick ${x.name || 'file #' + x.id}: ${reasonsText(x.reasons)}`, 'warn', 9000);
+    for (const x of r.warnings || []) toast(`Ticked, but note: ${reasonsText(x.reasons)}`, 'warn', 8000);
+    for (const o of r.needs_override || []) {
+      if (depth > 0) { toast(`Linis still won't tick ${o.name || 'file #' + o.id}.`, 'warn'); continue; }
+      if (await overrideDialog(o)) {
+        const r2 = await call('confirm_override', [o.id]);
+        if (r2) (await handleMarkResult(r2, depth + 1)).forEach(id => marked.add(id));
+      }
+    }
+    return marked;
+  }
+
+  async function handleOverrides(list) {
+    for (const o of list || []) {
+      if (await overrideDialog(o)) {
+        const r = await call('confirm_override', [o.id]);
+        if (r) {
+          const got = await handleMarkResult(r, 1);
+          if (got.size) toast(`Ticked ${o.name || 'the file'}.`, 'ok');
+        }
+      }
+    }
+    refreshBadges();
+  }
+
+  // ================================================================== CLEAN
+  async function loadClean() {
+    const root = $('#page-clean');
+    if (!state.clean.items) clear(root, pageHead('h-clean', 'Clean'), spinnerLine('Loading suggestions…'));
+    const [s, hist] = await Promise.all([call('suggestions', 'low'), callRaw('history')]);
+    if (!s) {
+      if (!state.clean.items) clear(root, pageHead('h-clean', 'Clean'), h('div', { class: 'empty', text: 'Couldn\'t load suggestions.' }));
+      return;
+    }
+    state.clean.items = s.items || [];
+    state.clean.history = hist && !hist.error ? (hist.batches || []) : [];
+    if (state.page === 'clean') renderClean();
+    refreshBadges();
+  }
+
+  function renderClean() {
+    const root = $('#page-clean');
+    const items = state.clean.items;
+    const f = state.clean.filters;
+    const counts = { high: 0, medium: 0, low: 0 };
+    items.forEach(i => { counts[i.confidence] = (counts[i.confidence] || 0) + 1; });
+    const tickedItems = items.filter(i => i.marked && i.checked);
+    const tickedBytes = sum(tickedItems);
+    const shown = items.filter(i => f[i.confidence] !== false);
+    const labels = { high: 'Proven', medium: 'Likely', low: 'Maybe' };
+
+    const chips = h('div', { class: 'chips', role: 'group', 'aria-label': 'Show confidence' },
+      ['high', 'medium', 'low'].map(k => h('button', {
+        class: `chip ${k}`, type: 'button', 'aria-pressed': String(!!f[k]),
+        onclick: () => { f[k] = !f[k]; renderClean(); },
+      }, `${labels[k]} · ${counts[k] || 0}`)));
+
+    const allShownTicked = shown.length > 0 && shown.every(i => i.marked && i.checked);
+    const headBox = h('input', {
+      type: 'checkbox', 'aria-label': 'Tick or untick all shown', checked: allShownTicked,
+      indeterminate: !allShownTicked && shown.some(i => i.marked && i.checked),
+      onchange: async (e) => {
+        const want = e.target.checked;
+        e.target.disabled = true;
+        await setTicked(shown.filter(i => (i.marked && i.checked) !== want), want);
+      },
+    });
+
+    const tbody = h('tbody', {}, shown.map(it => {
+      const on = !!(it.marked && it.checked);
+      const box = h('input', {
+        type: 'checkbox', checked: on, 'aria-label': `Tick ${it.name}`,
+        onchange: async (e) => { e.target.disabled = true; await setTicked([it], e.target.checked); },
+      });
+      return h('tr', {},
+        h('td', { style: { width: '36px' } }, box),
+        h('td', { class: 'wrap' }, h('div', { text: it.name }), h('span', { class: 'sub path', text: it.path })),
+        h('td', { class: 'num', text: size(it.size) }),
+        h('td', {}, h('span', { class: `badge ${it.confidence}`, text: labels[it.confidence] || it.confidence })),
+        h('td', { class: 'wrap small' }, it.summary ? h('div', { text: it.summary }) : null,
+          (it.reasons || []).length ? h('span', { class: 'sub', text: it.reasons.join('; ') }) : null));
+    }));
+
+    const histRows = (state.clean.history || []);
+    clear(root,
+      pageHead('h-clean', 'Clean', 'Tick what should go. Cleaning moves files to the Recycle Bin, and Undo puts them back.',
+        h('button', { class: 'btn', type: 'button', 'data-scan-btn': '', onclick: runScan }, 'Scan now')),
+      h('div', { class: 'card', style: { marginBottom: '16px' } },
+        h('div', { class: 'row', style: { flexWrap: 'wrap' } },
+          h('div', {}, h('div', { class: 'card-title', text: 'Ticked' }),
+            h('div', {}, h('span', { class: 'big', text: size(tickedBytes) }), h('span', { class: 'muted', text: '  ' + plural(tickedItems.length, 'file') }))),
+          h('div', { class: 'toolbar' },
+            h('button', { class: 'btn', type: 'button', onclick: doQuick }, 'Tick all proven (quick)'),
+            h('button', { class: 'btn', type: 'button', onclick: undoFlow }, 'Undo last clean'),
+            h('button', { class: 'btn primary', type: 'button', disabled: !tickedItems.length, onclick: () => cleanFlow() }, 'Clean…'))),
+        h('div', { class: 'scan-state', 'data-scan-state': '', 'aria-live': 'polite' })),
+      h('div', { class: 'toolbar', style: { marginBottom: '12px' } }, chips,
+        h('span', { class: 'muted small', text: `${shown.length} shown` })),
+      shown.length ? h('div', { class: 'table-wrap' }, h('table', {},
+        h('thead', {}, h('tr', {}, h('th', {}, headBox), h('th', { text: 'File' }), h('th', { class: 'num', text: 'Size' }), h('th', { text: 'Confidence' }), h('th', { text: 'Why' }))),
+        tbody))
+        : h('div', { class: 'empty', text: items.length ? 'Nothing matches these filters.' : 'No suggestions yet. Run a scan to find things Linis can prove are safe to clean.' }),
+      h('div', { class: 'section' },
+        h('h2', { text: 'History' }),
+        histRows.length ? h('div', { class: 'table-wrap' }, h('table', {},
+          h('thead', {}, h('tr', {}, h('th', { text: 'What' }), h('th', { text: 'When' }), h('th', { text: 'Status' }),
+            h('th', { class: 'num', text: 'Moved' }), h('th', { class: 'num', text: 'In bin' }), h('th', { class: 'num', text: 'Restored' }), h('th', { class: 'num', text: 'Deleted' }), h('th', { class: 'num', text: 'Size' }))),
+          h('tbody', {}, histRows.map(b => h('tr', {},
+            h('td', { class: 'wrap', text: b.label || `Batch ${b.id}` }),
+            h('td', { class: 'nowrap', text: ago(b.started_at), title: dateText(b.started_at) }),
+            h('td', { class: 'muted', text: b.status || '' }),
+            h('td', { class: 'num', text: b.recycled ?? 0 }),
+            h('td', { class: 'num', text: b.in_bin ?? 0 }),
+            h('td', { class: 'num', text: b.restored ?? 0 }),
+            h('td', { class: 'num', text: b.purged ?? 0 }),
+            h('td', { class: 'num', text: size(b.total_bytes) })))))) : h('div', { class: 'note', text: 'Nothing cleaned yet.' })));
+    updateScanUI();
+  }
+
+  /** Tick (mark + checked) or untick a list of suggestion items. */
+  async function setTicked(list, on) {
+    if (!list.length) { renderClean(); return; }
+    if (on) {
+      const needCheck = list.filter(i => i.marked && !i.checked);
+      const needMark = list.filter(i => !i.marked);
+      for (const i of needCheck) await call('set_checked', i.id, true);
+      if (needMark.length) {
+        const r = await call('mark', needMark.map(i => i.id));
+        if (r) await handleMarkResult(r);
+      }
+    } else {
+      await call('unmark', list.map(i => i.id));
+    }
+    await loadClean();
+  }
+
+  async function doQuick() {
+    const r = await call('quick');
+    if (r) toast(r.marked ? `Ticked ${plural(r.marked, 'proven file')} (${size(r.bytes)}).` : 'Nothing new to tick — every proven file is already ticked.', 'ok');
+    if (state.page === 'clean') loadClean(); else refreshBadges();
+  }
+
+  async function cleanFlow() {
+    const m = openModal({ title: 'Clean', wide: true });
+    m.set(spinnerLine('Checking every ticked file again…'));
+    m.buttons([{ label: 'Cancel', onClick: () => m.close() }]);
+    const p = await call('clean_preview');
+    if (!p) { m.close(); return; }
+    const items = p.items || [];
+    const go_ = items.filter(i => !i.reason), skip = items.filter(i => i.reason);
+    const goBytes = sum(go_);
+    if (!go_.length) {
+      m.set(h('p', { text: items.length ? 'None of the ticked files can be cleaned right now:' : 'Nothing is ticked yet.' }),
+        skip.length ? h('div', { class: 'scroll' }, pathList(skip, { reasonKey: 'reason' })) : null);
+      m.buttons([{ label: 'Close', kind: 'primary', onClick: () => m.close() }]);
+      return;
+    }
+    m.set(
+      h('p', { text: 'These files will be moved to the Recycle Bin. You can bring them back with Undo.' }),
+      h('div', { class: 'scroll' }, pathList(go_)),
+      h('div', { class: 'total-line' }, h('span', { text: 'Total' }), h('span', { text: size(p.total ?? goBytes) })),
+      skip.length ? [h('div', { class: 'sub-h', text: `Skipped — ${plural(skip.length, 'file')}` }), h('div', { class: 'scroll' }, pathList(skip, { reasonKey: 'reason' }))] : null,
+      p.big_batch ? h('div', { class: 'note amber', style: { marginTop: '12px' } }, h('strong', { text: 'This is a big batch. ' }), 'Take a moment to look through the list before you go on.') : null);
+    m.buttons([
+      { label: 'Cancel', onClick: () => m.close() },
+      {
+        label: `Move ${plural(go_.length, 'file')} (${size(p.total ?? goBytes)}) to the Recycle Bin`, kind: 'primary', onClick: async () => {
+          m.set(h('div', { class: 'wait', role: 'status' }, h('span', { class: 'spinner big', 'aria-hidden': 'true' }), h('b', { text: 'Moving to the Recycle Bin…' })));
+          m.buttons([]);
+          m.setBusy(true);
+          const r = await callRaw('clean', true);
+          m.setBusy(false);
+          m.close();
+          if (!r || (r.error && !r.batch_id)) { toast(String(r && r.error || 'Cleaning failed. Nothing was moved.'), 'error'); }
+          else {
+            toast(`Moved ${plural(r.recycled || 0, 'file')} (${size(r.bytes)}) to the Recycle Bin. Undo can bring them back.` +
+              ((r.skipped || []).length ? `\n${r.skipped.length} skipped.` : ''), 'ok', 8000);
+            if (r.error) toast(String(r.error), 'warn', 9000);
+          }
+          afterClean();
+        },
+      },
+    ]);
+  }
+
+  function afterClean() {
+    state.overview = null;
+    refreshBadges();
+    if (['clean', 'overview', 'bin'].includes(state.page)) PAGES[state.page].load({});
+  }
+
+  async function undoFlow() {
+    const ok = await confirmDialog({
+      title: 'Undo the last clean?',
+      message: 'Linis puts the files from its last clean back where they were.',
+      ok: 'Undo',
+    });
+    if (!ok) return;
+    const r = await call('undo', null);
+    if (!r) return;
+    const n = (r.restored || []).length, f = (r.failed || []).length;
+    toast(`Restored ${plural(n, 'file')}${r.label ? ` from “${r.label}”` : ''}.` + (f ? `\n${f} couldn't be restored.` : ''), f ? 'warn' : 'ok', 8000);
+    afterClean();
+  }
+
+  // ================================================================== RECYCLE BIN
+  async function loadBin(params = {}) {
+    if ('filter' in params) state.bin.filter = params.filter || null;
+    const root = $('#page-bin');
+    clear(root, pageHead('h-bin', 'Recycle Bin'), spinnerLine('Loading…'));
+    const r = await call('bin_list');
+    if (state.page !== 'bin') return;
+    if (!r) { clear(root, pageHead('h-bin', 'Recycle Bin'), h('div', { class: 'empty', text: 'Couldn\'t read the Recycle Bin.' })); return; }
+    const all = r.batches || [];
+    const flt = state.bin.filter;
+    const list = flt ? all.filter(b => String(b.label || '').toLowerCase().includes(flt.toLowerCase())) : all;
+    const total = sum(list, 'bytes');
+    clear(root,
+      pageHead('h-bin', 'Recycle Bin', 'Things Linis moved here. They still use disk space until they\'re deleted.',
+        h('button', { class: 'btn', type: 'button', onclick: () => call('open_target', 'shell:RecycleBinFolder') }, h('span', { html: ICON.open, style: { display: 'inline-flex' } }), 'Open Recycle Bin')),
+      h('div', { class: 'note', style: { marginBottom: '16px' } }, 'Linis only deletes its own items here, never the rest of your bin.'),
+      flt ? h('div', { class: 'toolbar', style: { marginBottom: '12px' } },
+        h('span', { class: 'chip', style: { color: 'var(--text)' } }, `Showing: ${flt}`),
+        h('button', { class: 'btn ghost small', type: 'button', onclick: () => loadBin({ filter: null }) }, 'Show all')) : null,
+      list.length ? [
+        h('div', { class: 'muted', style: { marginBottom: '10px' } }, h('b', { text: size(total), style: { color: 'var(--text)' } }), ` in ${plural(list.length, 'batch', 'batches')}`),
+        list.map(b => h('div', { class: 'batch' },
+          h('div', {}, h('div', { class: 'label', text: b.label || `Batch ${b.id}` }),
+            h('div', { class: 'meta', title: dateText(b.started_at) }, `${plural(b.items || 0, 'item')} · moved ${ago(b.started_at)}`)),
+          h('div', { class: 'toolbar' }, h('span', { class: 'size', text: size(b.bytes) }),
+            h('button', { class: 'btn danger small', type: 'button', onclick: () => purgeBatch(b), 'aria-label': `Delete ${b.label || 'batch'} permanently` }, 'Delete permanently…'))))]
+        : h('div', { class: 'empty', text: flt ? `Nothing from ${flt} is waiting in the Recycle Bin.` : 'Nothing from Linis is in the Recycle Bin.' }));
+  }
+
+  async function purgeBatch(b) {
+    const word = await typedDeleteDialog({
+      title: 'Delete permanently?',
+      message: `“${b.label || 'This batch'}” — ${plural(b.items || 0, 'item')}, ${size(b.bytes)}. This frees the space for good.`,
+    });
+    if (word !== 'delete') return;
+    toast('Deleting…', 'info', 2500);
+    const r = await call('bin_purge', b.id, word);
+    if (r) {
+      const f = (r.failed || []).length;
+      toast(`Freed ${size(r.bytes_freed)}.` + ((r.missing || []).length ? ` ${r.missing.length} were already gone.` : '') + (f ? ` ${f} couldn't be deleted.` : ''), f ? 'warn' : 'ok');
+    }
+    state.overview = null;
+    refreshBadges();
+    if (state.page === 'bin') loadBin({});
+  }
+
+  // ================================================================== ASSISTANT
+  let chatBuilt = false;
+  const CHAT_CHIPS = ['What takes space?', 'Which apps take the most space?', 'What can I clean?', 'Clear temp files'];
+
+  function loadChat() {
+    if (!chatBuilt) buildChat();
+    setTimeout(() => $('#chat-input').focus(), 30);
+  }
+
+  function buildChat() {
+    chatBuilt = true;
+    const root = $('#page-chat');
+    const log = h('div', { class: 'chat-log', id: 'chat-log', role: 'log', 'aria-live': 'polite', 'aria-label': 'Conversation' },
+      h('div', { class: 'msg bot' }, h('div', {}, 'Hi! Ask me where your space goes, which apps are big, or what\'s safe to clean. ',
+        'I never delete anything on my own — you always confirm first.')));
+    const ta = h('textarea', { id: 'chat-input', rows: '1', placeholder: 'Ask Linis…', 'aria-label': 'Message to Linis' });
+    const sendBtn = h('button', { class: 'btn primary', type: 'button', 'aria-label': 'Send', id: 'chat-send' }, h('span', { html: ICON.send, style: { display: 'inline-flex' } }));
+    const grow = () => { ta.style.height = 'auto'; ta.style.height = Math.min(180, ta.scrollHeight) + 'px'; };
+    ta.addEventListener('input', grow);
+    ta.addEventListener('keydown', e => {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
+    });
+    sendBtn.addEventListener('click', () => send());
+    function send(text) {
+      const t = (text ?? ta.value).trim();
+      if (!t || state.chatBusy) return;
+      ta.value = ''; grow();
+      ask(t);
+    }
+    const chips = h('div', { class: 'chips chat-chips', role: 'group', 'aria-label': 'Suggestions' },
+      CHAT_CHIPS.map(c => h('button', { class: 'chip', type: 'button', onclick: () => send(c) }, c)));
+    clear(root,
+      pageHead('h-chat', 'Assistant', 'Runs on this laptop. It can look things up and suggest — every action asks you first.'),
+      log, chips,
+      h('div', { class: 'chat-input' }, ta, sendBtn),
+      h('div', { class: 'chat-hint', text: 'Enter sends · Shift+Enter for a new line' }));
+  }
+
+  function scrollChat() {
+    const log = $('#chat-log');
+    log.scrollTop = log.scrollHeight;
+  }
+
+  async function ask(text) {
+    const log = $('#chat-log');
+    log.appendChild(h('div', { class: 'msg user', text }));
+    const thinking = h('div', { class: 'thinking', role: 'status' }, h('span', { class: 'dots', 'aria-hidden': 'true' }, h('span'), h('span'), h('span')), h('span', { text: 'thinking…' }));
+    log.appendChild(thinking);
+    scrollChat();
+    state.chatBusy = true;
+    $('#chat-send').disabled = true;
+    const r = await callRaw('chat', text);
+    state.chatBusy = false;
+    $('#chat-send').disabled = false;
+    thinking.remove();
+    if (!r || r.error) {
+      log.appendChild(h('div', { class: 'msg bot' }, h('span', { class: 'bad', text: String(r && r.error || 'No answer.') })));
+      scrollChat();
+      return;
+    }
+    const msg = h('div', { class: 'msg bot' });
+    const textEl = h('div');
+    textEl.innerHTML = renderMarkdown(r.text || '');
+    msg.appendChild(textEl);
+    for (const t of r.tables || []) msg.appendChild(renderChatTable(t));
+    const pa = r.pending_action;
+    if (pa) msg.appendChild(actionCard(pa));
+    else if (r.pending_clean) msg.appendChild(actionCard({ kind: 'clean', summary: 'Review the ticked files and clean' }));
+    else if (r.pending_undo) msg.appendChild(actionCard({ kind: 'undo', summary: 'Undo the last clean' }));
+    if (r.model) msg.appendChild(h('div', { class: 'meta', text: r.model }));
+    log.appendChild(msg);
+    scrollChat();
+    $('#chat-input').focus();
+    if ((r.overrides || []).length) await handleOverrides(r.overrides);
+    if (pa) handlePending(pa);
+    else refreshBadges();
+  }
+
+  const ACTION_LABEL = {
+    remove_app: 'Open removal wizard…', clear_cache: 'Clear cache…', open: 'Open…', scan: 'Scan…', quick: 'Tick proven files…',
+    clean: 'Review and clean…', undo: 'Undo…', empty_leftovers: 'Go to Recycle Bin',
+  };
+
+  function actionCard(pa) {
+    return h('div', { class: 'action-card' },
+      h('div', { class: 'what', text: pa.summary || ACTION_LABEL[pa.kind] || pa.kind }),
+      h('button', { class: 'btn small primary', type: 'button', onclick: () => handlePending(pa) }, ACTION_LABEL[pa.kind] || 'Continue…'));
+  }
+
+  /** pending_action: every action asks first (API.md → Chat). */
+  async function handlePending(pa) {
+    switch (pa.kind) {
+      case 'remove_app':
+        if (pa.app) openRemovalWizard(pa.app);
+        break;
+      case 'clear_cache':
+        if (pa.app) openRemovalWizard(pa.app, 'cache');
+        break;
+      case 'open': {
+        if (!pa.target) break;
+        const ok = await confirmDialog({ title: 'Open this?', message: pa.summary || 'Linis will open:', detail: pa.target, ok: 'Open' });
+        if (ok) await call('open_target', pa.target);
+        break;
+      }
+      case 'scan': {
+        const ok = await confirmDialog({ title: 'Scan now?', message: (pa.summary ? pa.summary + ' ' : '') + 'Scanning only reads your folders. It can take a few minutes.', ok: 'Scan' });
+        if (ok) runScan();
+        break;
+      }
+      case 'quick': {
+        const ok = await confirmDialog({ title: 'Tick the proven files?', message: (pa.summary ? pa.summary + ' ' : '') + 'This only ticks them; nothing is moved until you press Clean.', ok: 'Tick them' });
+        if (ok) await doQuick();
+        break;
+      }
+      case 'clean':
+        cleanFlow();
+        break;
+      case 'undo':
+        undoFlow();
+        break;
+      case 'empty_leftovers':
+        go('bin', { filter: pa.app || null });
+        break;
+      default:
+        toast(`Linis doesn't know how to do “${pa.kind}” from here.`, 'warn');
+    }
+  }
+
+  function renderChatTable(t) {
+    const cols = t.columns || [];
+    const frag = document.createDocumentFragment();
+    if (t.title) frag.appendChild(h('div', { class: 'tbl-title', text: t.title }));
+    const looksNum = (v) => /^[~\d.,\s]+( ?(B|KB|MB|GB|TB|%|files?))?$/i.test(String(v)) && String(v).trim() !== '';
+    frag.appendChild(h('div', { class: 'table-wrap' }, h('table', {},
+      cols.length ? h('thead', {}, h('tr', {}, cols.map(c => h('th', { text: c })))) : null,
+      h('tbody', {}, (t.rows || []).map(row => h('tr', {},
+        (Array.isArray(row) ? row : Object.values(row || {})).map(c => h('td', { class: looksNum(c) ? 'num' : 'wrap', text: c ?? '' }))))))));
+    return frag;
+  }
+
+  /** Tiny safe markdown: escape first, then **bold**, `code`, "- " lists, line breaks. */
+  function renderMarkdown(src) {
+    const inline = (s) => s.split(/(`[^`\n]+`)/g).map((part, i) =>
+      i % 2 ? `<code>${part.slice(1, -1)}</code>` : part.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')).join('');
+    const lines = escapeHTML(src).split(/\r?\n/);
+    const out = [];
+    let list = null, para = [];
+    const flushPara = () => { if (para.length) { out.push(`<div>${para.map(inline).join('<br>')}</div>`); para = []; } };
+    const flushList = () => { if (list) { out.push(`<ul>${list.map(x => `<li>${inline(x)}</li>`).join('')}</ul>`); list = null; } };
+    for (const line of lines) {
+      const m = /^\s*[-*•] +(.*)$/.exec(line);
+      if (m) { flushPara(); (list = list || []).push(m[1]); continue; }
+      flushList();
+      if (line.trim() === '') { flushPara(); if (out.length && out[out.length - 1] !== '<div style="height:8px"></div>') out.push('<div style="height:8px"></div>'); continue; }
+      para.push(line);
+    }
+    flushPara(); flushList();
+    while (out.length && out[out.length - 1] === '<div style="height:8px"></div>') out.pop();
+    return out.join('');
+  }
+
+  // ================================================================== boot
+  let started = false;
+  function start() {
+    if (started) return;
+    if (!api()) return;
+    started = true;
+    $$('.nav button').forEach(b => b.addEventListener('click', () => go(b.dataset.page)));
+    $('#drawer-backdrop').addEventListener('click', () => drawer.close());
+    go('overview');
+  }
+
+  function boot() {
+    if (/(^|[?&])mock\b/.test(location.search.slice(1))) {
+      const s = document.createElement('script');
+      s.src = 'mock.js';
+      s.onload = start;
+      s.onerror = () => toast('mock.js could not be loaded.', 'error');
+      document.head.appendChild(s);
+      return;
+    }
+    window.addEventListener('pywebviewready', start);
+    if (api()) start();
+    else {
+      // The bridge usually fires pywebviewready; poll briefly as a fallback.
+      let n = 0;
+      const t = setInterval(() => { if (started || ++n > 100) clearInterval(t); else if (api()) start(); }, 100);
+      setTimeout(() => {
+        if (!started) clear($('#page-overview'), h('div', { class: 'empty' },
+          h('h2', { text: 'Waiting for Linis…' }),
+          h('p', { class: 'muted', text: 'This page is the Linis app window. Start it with  linis gui . (For a design preview in a browser, add ?mock to the address.)' })));
+      }, 2500);
+    }
+  }
+
+  // expose a little for debugging in the dev console
+  window.Linis = { go, call, state, toast };
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+  else boot();
+})();

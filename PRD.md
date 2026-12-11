@@ -56,6 +56,7 @@ A single user: a CS student and developer on Windows 11 with ~18 git repos sprea
 | S17 | **Apps are removed only by their own uninstaller, after the human's choice.** Linis never deletes program files itself. Leftover app folders (AppData Local/Roaming/LocalLow, ProgramData) may be removed only after the app is confirmed uninstalled (or, for cache-only clearing, while it is not running), only the app's own folders (never a publisher's parent folder, a shared Windows folder, a link, a folder another installed app uses, or one containing a code repository), after the human's y, to the Recycle Bin first. The user's own work found inside (Projects, Drafts, Saves…) is shown first and can be kept. Anything too big for the Recycle Bin, and emptying Linis's own items from the bin, happens only after the typed word `delete`. Linis never empties the whole Recycle Bin. Programming tools, Windows components, drivers and shared runtimes are never offered. Sandbox mode never starts a real uninstaller. |
 | S18 | **`linis watch` runs only while its window is open** (no services, startup entries or scheduled tasks). It reports; it never deletes, and only marks with `--mark` (proven items, still needing `clean` + y). |
 | S19 | **The chat never answers with a silent no.** A request either becomes an action the human confirms in the terminal, or gets feedback: what can't be done, why, and what Linis can do instead. A stale offer never runs: anything but an immediate yes cancels it. |
+| S20 | **The desktop app is presentation only.** The page never sends a path to delete. It sends app names, modes, file ids and the typed word. `linis.gui.api` re-runs every check the CLI runs: protected apps, still installed, running programs, Recycle Bin capacity, typed `delete` for anything permanent, and an allow-list for what it may open. |
 
 ## 5. Phases
 
@@ -66,7 +67,7 @@ A single user: a CS student and developer on Windows 11 with ~18 git repos sprea
 | 2 | Screenshot Analyzer: OCR + local vision captions + tags (code, chat, receipt, school, meme) | CLI + GUI |
 | 3 | Downloads Watcher (watchdog) with toast notifications | Background service |
 | 4 | App Manager (installed apps, size, last used, open the app's uninstaller) + richer stats | GUI |
-| Later | Tauri + React + Tailwind desktop GUI on top of the same Python core (FastAPI bridge, PyInstaller sidecar) | GUI |
+| **v0.7** | Desktop GUI, black theme: pywebview (Edge WebView2) + vanilla HTML/CSS/JS on the same Python core. No server or port: the page calls `linis.gui.api.Api` directly. Tauri was dropped because it would need a Rust toolchain, a sidecar and a local HTTP bridge for no safety gain. | GUI (`linis gui`) |
 
 The core library has no CLI code in it, so the GUI can reuse it unchanged.
 

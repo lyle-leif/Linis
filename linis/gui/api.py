@@ -1,0 +1,431 @@
+"""Python side of the desktop app (see API.md). Every safety decision is made HERE.
+
+The page never sends a path to delete: it sends an app name, a mode, IDs, and the
+user's typed word. This module recomputes and re-checks everything with the same
+core functions the CLI uses (protection, still installed, running programs,
+Recycle Bin capacity, typed ``delete`` for anything permanent).
+
+All calls run on ONE worker thread, so the SQLite connection and the assistant are
+only ever used from that thread.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Callable
+
+from linis import __version__
+from linis.core import apps, audit, cleanup, db, evidence, recyclebin, scanner, storage
+from linis.core.config import Context
+
+CONFIRM_WORD = "delete"
+OPEN_OK_PREFIX = ("ms-settings:",)
+OPEN_OK_EXACT = {"shell:RecycleBinFolder"}
+
+
+class GuiError(Exception):
+    """A refusal or problem to show the user in plain words."""
+
+
+def _f(path: str | os.PathLike[str]) -> str:
+    return str(path)
+
+
+class Api:
+    def __init__(self, ctx: Context, *, opener: Callable[[str], None] | None = None,
+                 uninstall_kwargs: dict | None = None) -> None:
+        self._ctx = ctx
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="linis-gui")
+        self._conn = None
+        self._agent = None
+        self._opener = opener or (lambda t: os.startfile(t))  # noqa: S606 - checked in open_target
+        self._uninstall_kwargs = uninstall_kwargs or {}
+
+    # ------------------------------------------------------------------ plumbing
+    def _run(self, fn: Callable[[], Any]) -> dict:
+        def job():
+            if self._conn is None:
+                self._conn = db.open_db(self._ctx)
+            return fn()
+        try:
+            out = self._pool.submit(job).result()
+            return out if isinstance(out, dict) else {"result": out}
+        except GuiError as e:
+            return {"error": str(e)}
+        except Exception as e:  # never crash the window; log for us, plain words for the user
+            audit.log(self._ctx, "gui_error", error=type(e).__name__, detail=traceback.format_exc()[-800:])
+            return {"error": f"Something went wrong ({type(e).__name__}). Nothing was changed."}
+
+    def close(self) -> None:
+        self._pool.shutdown(wait=False, cancel_futures=True)
+
+    @property
+    def conn(self):
+        return self._conn
+
+    def _drive(self) -> str:
+        return os.path.splitdrive(str(self._ctx.home))[0] or "C:"
+
+    def _free(self) -> int:
+        try:
+            return shutil.disk_usage(self._drive() + "\\").free
+        except OSError:
+            return 0
+
+    # ------------------------------------------------------------------ overview
+    def overview(self) -> dict:
+        def go():
+            conn = self.conn
+            by: dict[str, dict] = {k: {"count": 0, "bytes": 0} for k in ("high", "medium", "low")}
+            for s in evidence.load(conn, min_confidence="low"):
+                b = by.setdefault(s["confidence"], {"count": 0, "bytes": 0})
+                b["count"] += 1
+                b["bytes"] += s["size"]
+            t = conn.execute("SELECT COUNT(*), COALESCE(SUM(f.size),0) FROM marks m JOIN files f ON f.id = m.file_id "
+                             "WHERE m.checked = 1").fetchone()
+            last = conn.execute("SELECT finished_at, files_seen FROM scans WHERE status = 'done' "
+                                "ORDER BY id DESC LIMIT 1").fetchone()
+            try:
+                du = shutil.disk_usage(self._drive() + "\\")
+                disk = {"drive": self._drive(), "total": du.total, "free": du.free, "used": du.used}
+            except OSError:
+                disk = {"drive": self._drive(), "total": 0, "free": 0, "used": 0}
+            kept = cleanup.kept_in_bin(conn)
+            rep = apps.load(self._ctx)
+            top_apps = [{"name": a.name, "total": a.total, "can_uninstall": a.can_uninstall}
+                        for a in (rep.apps if rep else [])
+                        if not (a.protected and "Windows" in a.protected)][:5]
+            srep = storage.load(self._ctx)
+            folders: list[dict] = []
+            if srep:
+                for sec in srep.sections:
+                    for e in sec.entries:
+                        folders.append({"path": e.path, "size": e.size, "hint": e.hint or ""})
+                seen, uniq = set(), []
+                for f in sorted(folders, key=lambda x: -x["size"]):
+                    if f["path"] not in seen:
+                        seen.add(f["path"])
+                        uniq.append(f)
+                folders = uniq[:5]
+            return {"version": __version__, "disk": disk,
+                    "last_scan": {"when": last["finished_at"], "files": last["files_seen"]} if last else None,
+                    "suggestions": by, "ticked": {"count": t[0], "bytes": t[1]},
+                    "bin": {"linis_bytes": sum(b.get("bytes", 0) for b in kept), "batches": len(kept)},
+                    "top_apps": top_apps, "top_folders": folders}
+        return self._run(go)
+
+    # ------------------------------------------------------------------ storage (read-only)
+    def storage_report(self, refresh: bool = False) -> dict:
+        def go():
+            rep = None if refresh else storage.load(self._ctx)
+            if rep is None:
+                rep = storage.build_report(self._ctx)
+                storage.save(self._ctx, rep)
+            return {"created_at": rep.created_at,
+                    "sections": [{"title": s.title, "path": s.path, "total": s.total,
+                                  "rows": [{"path": e.path, "size": e.size, "hint": e.hint or "", "estimated": False}
+                                           for e in s.entries]} for s in rep.sections]}
+        return self._run(go)
+
+    def folder(self, path: str) -> dict:
+        def go():
+            from linis.core import contents
+
+            p = Path(path)
+            if not p.is_dir():
+                raise GuiError(f"{path} is not a folder (or it no longer exists).")
+            head = contents.summarize_folder(str(p), ctx=self._ctx)
+            items = contents.list_with_summaries(str(p), ctx=self._ctx, conn=self.conn, limit=300)
+            return {"path": str(p), "parent": str(p.parent) if p.parent != p else None,
+                    "summary": head.summary, "size": head.size,
+                    "items": [{"name": i.name, "path": i.path, "is_dir": i.is_dir, "size": i.size,
+                               "summary": i.summary, "can_clean": i.can_clean, "estimated": i.estimated}
+                              for i in items]}
+        return self._run(go)
+
+    # ------------------------------------------------------------------ apps
+    def _report(self, refresh: bool = False) -> apps.AppsReport:
+        rep = None if refresh else apps.load(self._ctx)
+        if rep is None or time.time() - rep.created_at > 24 * 3600:
+            rep = apps.build_report(self._ctx)
+            apps.save(self._ctx, rep)
+        return rep
+
+    def _app(self, name: str) -> tuple[apps.AppsReport, apps.App]:
+        rep = self._report()
+        found = apps.find(rep, name)
+        exact = [a for a in found if a.name.lower() == str(name).lower()]
+        pick = exact or found
+        if len(pick) != 1:
+            raise GuiError(f"No single installed app matches {name!r}." if not pick else
+                           "Several apps match: " + ", ".join(a.name for a in pick[:6]))
+        return rep, pick[0]
+
+    def apps_list(self, refresh: bool = False) -> dict:
+        def go():
+            rep = self._report(refresh)
+            return {"measured_at": rep.created_at, "total": sum(a.total for a in rep.apps),
+                    "apps": [{"name": a.name, "publisher": a.publisher, "version": a.version, "total": a.total,
+                              "program": a.install_size, "data": a.data_size, "last_active": a.last_active,
+                              "protected": a.protected, "hint": a.hint, "can_uninstall": a.can_uninstall}
+                             for a in rep.apps]}
+        return self._run(go)
+
+    @staticmethod
+    def _lo(items) -> list[dict]:
+        return [{"path": lo.path, "size": lo.size, "ok": lo.ok, "reason": lo.reason} for lo in items]
+
+    def app_plan(self, name: str) -> dict:
+        def go():
+            rep, a = self._app(name)
+            targets = apps.removal_targets(self._ctx, a, report=rep)
+            cache = apps.removal_targets(self._ctx, a, cache_only=True, report=rep)
+            return {"name": a.name, "total": a.total, "program": a.install_size, "data": a.data_size,
+                    "protected": a.protected, "hint": a.hint, "can_uninstall": a.can_uninstall,
+                    "install_location": a.install_location,
+                    "work": [{"path": w, "size": s} for lo in targets if lo.ok for w, s in lo.work],
+                    "targets": self._lo(targets), "cache": self._lo(cache),
+                    "cache_total": sum(c.size for c in cache if c.ok),
+                    "running": [exe for _, exe in apps.running_in(apps.app_folders(a))]}
+        return self._run(go)
+
+    def app_is_installed(self, name: str) -> dict:
+        return self._run(lambda: {"installed": apps.still_installed(self._ctx, name)})
+
+    def app_uninstall(self, name: str) -> dict:
+        def go():
+            _, a = self._app(name)
+            if a.protected:
+                raise GuiError(f"Linis won't uninstall {a.name}: {a.protected}.")
+            if not apps.still_installed(self._ctx, a.name):
+                raise GuiError(f"Windows no longer lists {a.name} under that exact name (it may have updated). "
+                               "Nothing was changed. Refresh the app list and try again.")
+            audit.log(self._ctx, "gui_uninstall", app=a.name)
+            res = apps.uninstall(self._ctx, a, **self._uninstall_kwargs)
+            return {"started": res.started, "gone": res.gone, "message": res.message}
+        return self._run(go)
+
+    def _leftover_items(self, name: str, mode: str) -> tuple[apps.App, list[tuple[str, int]], list[apps.Leftover]]:
+        if mode not in ("all", "keep_work", "cache"):
+            raise GuiError("Unknown mode.")
+        rep, a = self._app(name)
+        if mode == "cache":
+            if a.protected and "no uninstaller" not in a.protected:
+                raise GuiError(f"Linis won't touch {a.name}: {a.protected}.")
+            running = apps.running_in(apps.app_folders(a))
+            if running:
+                raise GuiError(f"{a.name} is running ({os.path.basename(running[0][1])}). Close it first.")
+            targets = apps.removal_targets(self._ctx, a, cache_only=True, report=rep)
+            items = [(lo.path, lo.size) for lo in targets if lo.ok and os.path.exists(lo.path)]
+        else:
+            if apps.still_installed(self._ctx, a.name):
+                raise GuiError(f"{a.name} is still installed. Leftovers are only removed after its uninstaller "
+                               "has finished.")
+            from linis.cli.app_removal import _leftover_paths   # same selection as the CLI
+
+            targets = apps.removal_targets(self._ctx, a, report=rep)
+            items = _leftover_paths(targets, mode)
+        return a, items, targets
+
+    def leftovers(self, name: str, mode: str) -> dict:
+        def go():
+            a, items, targets = self._leftover_items(name, mode)
+            running = [exe for _, exe in apps.running_in([p for p, _ in items])] if items else []
+            drive = self._drive()
+            cap = recyclebin.capacity(drive)
+            too_big = [(p, s) for p, s in items if cap.nuke_on_delete or s > cap.max_bytes]
+            fits = sum(s for p, s in items if (p, s) not in too_big)
+            return {"items": [{"path": p, "size": s} for p, s in items], "total": sum(s for _, s in items),
+                    "too_big": [{"path": p, "size": s} for p, s in too_big],
+                    "evict_bytes": recyclebin.eviction_bytes(drive, fits) if fits else 0,
+                    "bin_off": cap.nuke_on_delete, "running": running,
+                    "kept": [{"path": lo.path, "reason": lo.reason} for lo in targets if not lo.ok]}
+        return self._run(go)
+
+    def move_leftovers(self, name: str, mode: str, confirm: str = "") -> dict:
+        def go():
+            a, items, _ = self._leftover_items(name, mode)      # every check again, server side
+            if not items:
+                raise GuiError("Nothing left to move.")
+            running = apps.running_in([p for p, _ in items])
+            if running:
+                raise GuiError("Close these first: " + ", ".join(os.path.basename(e) for _, e in running[:5]))
+            cap = recyclebin.capacity(self._drive())
+            too_big = {p for p, s in items if cap.nuke_on_delete or s > cap.max_bytes}
+            allow = too_big if str(confirm).strip().lower() == CONFIRM_WORD else set()
+            todo = [(p, s) for p, s in items if p not in too_big or p in allow]
+            before = self._free()
+            label = f"{a.name} {'cache' if mode == 'cache' else 'leftovers'}"
+            res = cleanup.recycle_paths(self._ctx, self.conn, todo, label=label, allow_permanent=allow)
+            skipped = [{"path": p, "reason": r} for p, r in res.skipped]
+            skipped += [{"path": p, "reason": "too big for the Recycle Bin (not confirmed)"}
+                        for p in sorted(too_big - allow)]
+            return {"batch_id": res.batch_id, "moved": [{"path": p, "size": s} for p, s in res.moved],
+                    "permanent": [{"path": p, "size": s} for p, s in res.permanent], "skipped": skipped,
+                    "moved_bytes": sum(s for _, s in res.moved), "free_before": before, "free_after": self._free()}
+        return self._run(go)
+
+    # ------------------------------------------------------------------ recycle bin
+    def bin_list(self) -> dict:
+        return self._run(lambda: {"batches": [{"id": b["id"], "label": b.get("label"), "started_at": b["started_at"],
+                                               "items": b.get("items"), "bytes": b.get("bytes", 0)}
+                                              for b in cleanup.kept_in_bin(self.conn)]})
+
+    def bin_purge(self, batch_id: int, confirm: str = "") -> dict:
+        def go():
+            if str(confirm).strip().lower() != CONFIRM_WORD:
+                raise GuiError("Type delete to confirm. Nothing was deleted.")
+            ids = {b["id"] for b in cleanup.kept_in_bin(self.conn)}
+            if int(batch_id) not in ids:
+                raise GuiError("That batch isn't in the Recycle Bin any more.")
+            pr = cleanup.purge_batch(self._ctx, self.conn, int(batch_id))
+            return {"purged": [list(x) for x in pr.purged], "missing": list(pr.missing),
+                    "failed": [list(x) if isinstance(x, (list, tuple)) else x for x in pr.failed],
+                    "bytes_freed": pr.bytes_freed}
+        return self._run(go)
+
+    def open_target(self, target: str) -> dict:
+        def go():
+            t = str(target or "")
+            if not (t.startswith(OPEN_OK_PREFIX) or t in OPEN_OK_EXACT or (os.path.isabs(t) and os.path.isdir(t))):
+                raise GuiError("Linis only opens Settings pages, the Recycle Bin or a folder.")
+            self._opener(t)
+            return {"ok": True}
+        return self._run(go)
+
+    # ------------------------------------------------------------------ review & clean
+    def suggestions(self, min_confidence: str = "low") -> dict:
+        def go():
+            marks = {r["file_id"]: bool(r["checked"]) for r in self.conn.execute("SELECT file_id, checked FROM marks")}
+            out = []
+            for s in evidence.load(self.conn, min_confidence=min_confidence):
+                reasons = s.get("reasons")
+                if isinstance(reasons, str):
+                    import json
+
+                    try:
+                        reasons = json.loads(reasons)
+                    except ValueError:
+                        reasons = [reasons]
+                out.append({"id": s["file_id"], "name": s["name"], "path": s["path"], "size": s["size"],
+                            "confidence": s["confidence"], "summary": s.get("summary") or "",
+                            "reasons": [str(r) for r in (reasons or [])],
+                            "marked": s["file_id"] in marks, "checked": marks.get(s["file_id"], False)})
+            out.sort(key=lambda x: ({"high": 0, "medium": 1}.get(x["confidence"], 2), -x["size"]))
+            return {"items": out}
+        return self._run(go)
+
+    @staticmethod
+    def _mark_out(r: cleanup.MarkResult) -> dict:
+        return {"marked": list(r.marked), "refused": [{"id": i, "reasons": v} for i, v in r.refused.items()],
+                "warnings": [{"id": i, "reasons": v} for i, v in r.warnings.items()], "needs_override": []}
+
+    def mark(self, ids: list[int]) -> dict:
+        return self._run(lambda: self._mark_out(cleanup.mark(self._ctx, self.conn, [int(i) for i in ids],
+                                                             source="gui")))
+
+    def confirm_override(self, ids: list[int]) -> dict:
+        def go():
+            if self._agent is not None and getattr(self._agent, "pending_overrides", None):
+                return self._mark_out(self._agent.confirm_override([int(i) for i in ids]))
+            return self._mark_out(cleanup.mark(self._ctx, self.conn, [int(i) for i in ids], source="gui_override"))
+        return self._run(go)
+
+    def unmark(self, ids: list[int]) -> dict:
+        return self._run(lambda: {"ok": True, "count": cleanup.unmark(self._ctx, self.conn, [int(i) for i in ids])})
+
+    def set_checked(self, file_id: int, checked: bool) -> dict:
+        def go():
+            cleanup.set_checked(self._ctx, self.conn, int(file_id), bool(checked))
+            return {"ok": True}
+        return self._run(go)
+
+    def quick(self) -> dict:
+        def go():
+            r = cleanup.quick(self._ctx, self.conn)
+            size = 0
+            if r.ticked:
+                q = ",".join("?" * len(r.ticked))
+                size = self.conn.execute(f"SELECT COALESCE(SUM(size),0) FROM files WHERE id IN ({q})",
+                                         r.ticked).fetchone()[0]
+            return {"marked": len(r.ticked), "listed": len(r.listed), "bytes": size}
+        return self._run(go)
+
+    def clean_preview(self) -> dict:
+        def go():
+            plan = cleanup.plan_clean(self._ctx, self.conn)
+            items = [{"id": i.file_id, "path": i.path, "size": i.size, "reason": None} for i in plan.items]
+            items += [{"id": i.file_id, "path": i.path, "size": i.size, "reason": i.reason} for i in plan.dropped]
+            return {"items": items, "total": plan.total, "big_batch": plan.big_batch}
+        return self._run(go)
+
+    def clean(self, confirm: bool = False) -> dict:
+        def go():
+            if confirm is not True:
+                raise GuiError("Cleaning needs your confirmation. Nothing was moved.")
+            plan = cleanup.plan_clean(self._ctx, self.conn)
+            if not plan.items:
+                raise GuiError("Nothing is ticked (or nothing passed the safety re-check).")
+            res = cleanup.execute_clean(self._ctx, self.conn, plan)
+            return {"batch_id": res.batch_id, "recycled": len(res.recycled), "bytes": res.total,
+                    "skipped": [{"path": i.path, "reason": i.reason} for i in res.skipped], "error": res.error}
+        return self._run(go)
+
+    def undo(self, batch_id: int | None = None) -> dict:
+        def go():
+            if batch_id and self.conn.execute("SELECT 1 FROM batches WHERE id = ?", (int(batch_id),)).fetchone() is None:
+                raise GuiError(f"There is no cleanup #{int(batch_id)}.")
+            res = cleanup.undo(self._ctx, self.conn, int(batch_id) if batch_id else None)
+            if res.batch_id is None:
+                raise GuiError("Nothing to undo.")
+            row = self.conn.execute("SELECT label FROM batches WHERE id = ?", (res.batch_id,)).fetchone()
+            return {"batch_id": res.batch_id, "label": row["label"] if row else None,
+                    "restored": [list(x) for x in res.restored], "failed": [list(x) for x in res.failed]}
+        return self._run(go)
+
+    def history(self) -> dict:
+        def go():
+            out = []
+            for b in cleanup.history(self.conn):
+                out.append({"id": b["id"], "label": b.get("label"), "started_at": b.get("started_at"),
+                            "status": b.get("status"), "recycled": b.get("recycled", 0), "in_bin": b.get("in_bin", 0),
+                            "restored": b.get("restored", 0), "purged": b.get("purged", 0),
+                            "total_bytes": b.get("total_bytes") or 0})
+            return {"batches": out}
+        return self._run(go)
+
+    def scan(self) -> dict:
+        def go():
+            from linis.core import project_guard
+
+            res = scanner.scan(self._ctx, self.conn)
+            project_guard.run(self._ctx, self.conn, res.scan_id)
+            sugg = evidence.refresh(self._ctx, self.conn)
+            return {"files": res.files_seen, "seconds": res.seconds, "suggestions": len(sugg)}
+        return self._run(go)
+
+    # ------------------------------------------------------------------ assistant
+    def chat(self, text: str) -> dict:
+        def go():
+            from linis.core.agent import Agent
+
+            if self._agent is None:
+                self._agent = Agent(self._ctx, self.conn)
+            r = self._agent.ask(str(text)[:2000])
+            pa = getattr(r, "pending_action", None)
+            out = {"text": r.text,
+                   "tables": [{"title": t.title, "columns": list(t.columns), "rows": [[str(c) for c in row]
+                                                                                    for row in t.rows]}
+                              for t in (r.tables or [])],
+                   "pending_action": ({"kind": pa.kind, "app": pa.app, "target": pa.target, "summary": pa.summary}
+                                      if pa is not None else None),
+                   "overrides": [dict(o) for o in (r.pending_overrides or [])],
+                   "model": r.model, "pending_clean": bool(r.pending_clean), "pending_undo": r.pending_undo}
+            self._agent.clear_pending()       # the page asks the human; nothing stays armed here
+            return out
+        return self._run(go)

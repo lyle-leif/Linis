@@ -22,6 +22,23 @@ python -m venv .venv
 .\.venv\Scripts\python -m pytest
 ```
 
+## Desktop app (black theme)
+
+```powershell
+.\.venv\Scripts\python -m pip install -e ".[gui]"
+linis gui
+```
+
+A window with six pages: **Overview**, **Storage**, **Apps**, **Clean**, **Recycle Bin** and **Assistant**.
+It uses the same safe core as the commands, with the same rules:
+- every action asks you first;
+- removing an app runs the app's own uninstaller, and its leftovers go to the Recycle Bin;
+- anything permanent needs you to type `delete`;
+- Undo works the same as `linis undo`.
+
+The window runs on this laptop: no web server, no port, nothing online. The page never sends file paths to delete. It sends an app name or a file id, and Python re-checks every safety rule itself.
+Try it on fake files first: `linis --sandbox <folder> gui`.
+
 ## Typical use
 
 ```powershell
