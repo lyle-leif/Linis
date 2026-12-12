@@ -1235,6 +1235,30 @@ def system_route(ctx: Context, conn: sqlite3.Connection, text: str) -> ActionRes
 
 
 # --------------------------------------------------------------------------- #
+# Small talk: answered at once, without the local AI
+# --------------------------------------------------------------------------- #
+HELP_REPLY = ("I can tell you what's using your space, which apps are big and what looks safe to clean, "
+              "and I can start a cleanup, an uninstall, a cache clear or a Windows space fix. "
+              "I always ask before changing anything. Try \"what's taking up space?\", "
+              "\"biggest apps\" or \"clear temp files\".")
+_SMALLTALK = (
+    (re.compile(r"(?:hi|hello|hey|yo|good (?:morning|afternoon|evening)|kumusta|kamusta)(?: there| linis)?"),
+     "Hi! Ask me what's using your space, or what's safe to clean."),
+    (re.compile(r"(?:thanks|thank you|ty|salamat)(?: so much| a lot| linis| po)?"), "You're welcome."),
+    (re.compile(r"(?:help|what can you do|what do you do|what can i (?:ask|say)|how can you help(?: me)?)"),
+     HELP_REPLY),
+)
+
+
+def smalltalk(low: str) -> ActionResult | None:
+    said = low.strip().rstrip("?!. ")
+    for pattern, answer in _SMALLTALK:
+        if pattern.fullmatch(said):
+            return ActionResult("smalltalk", answer)
+    return None
+
+
+# --------------------------------------------------------------------------- #
 # The router
 # --------------------------------------------------------------------------- #
 def route(ctx: Context, conn: sqlite3.Connection, text: str, memory: intents.Memory | None = None
@@ -1244,6 +1268,9 @@ def route(ctx: Context, conn: sqlite3.Connection, text: str, memory: intents.Mem
         return None
     p = parse(text)
     low = _norm_text(text)
+    talk = smalltalk(low)
+    if talk is not None:
+        return talk
     rest = _GREETING.sub("", low, count=1)
     for _ in range(4):
         m = _POLITE.match(rest) or _FILLER.match(rest)

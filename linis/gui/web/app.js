@@ -2107,6 +2107,7 @@
     T.cachesLoading = false;
     if (r) T.caches = r;
     renderCachesCard();
+    if (r && r.stale) loadCaches(true);   // shown from last time: measure again behind it
   }
 
   function cachesCard() {
@@ -2125,7 +2126,7 @@
     const head = h('div', { class: 'row' },
       h('div', { class: 'card-title', style: { margin: 0 }, text: 'Developer caches' }),
       h('div', { class: 'toolbar' },
-        C ? h('span', { class: 'muted small', text: `${size(C.total)} in total` }) : null,
+        C ? h('span', { class: 'muted small', text: `${size(C.total)} in total · ${T.cachesLoading ? 'measuring again…' : `measured ${ago(C.measured_at)}`}` }) : null,
         h('button', { class: 'btn ghost small', type: 'button', disabled: T.cachesLoading || !!job, onclick: () => loadCaches(true) }, 'Measure again')));
     if (!C) return [head, T.cachesLoading ? spinnerLine('Asking your developer tools how big their caches are…') : h('div', { class: 'note', style: { marginTop: '10px' }, text: 'Couldn\'t read the caches.' })];
     const rows = (C.caches || []).slice().sort((a, b) => (Number(b.available) - Number(a.available)) || (b.size - a.size));
@@ -2864,6 +2865,7 @@
 
   function loadChat() {
     if (!chatBuilt) buildChat();
+    callRaw('chat_warm');   // load the model while the question is being typed
     setTimeout(() => $('#chat-input').focus(), 30);
   }
 
@@ -2901,6 +2903,24 @@
     log.scrollTop = log.scrollHeight;
   }
 
+  // Start the reply, then show it as it's written.
+  async function streamChat(text, thinking) {
+    const s = await callRaw('chat_start', text);
+    if (!s || s.error) return s;
+    let live = null;
+    for (;;) {
+      await new Promise(done => setTimeout(done, 150));
+      const p = await callRaw('chat_progress');
+      if (!p || p.error) return p;
+      if (!p.running) { if (live) live.remove(); return p.reply; }
+      if (p.partial) {
+        if (!live) { live = h('div', { class: 'msg bot' }); thinking.before(live); thinking.hidden = true; }
+        live.innerHTML = renderMarkdown(p.partial);
+        scrollChat();
+      }
+    }
+  }
+
   async function ask(text) {
     const log = $('#chat-log');
     log.appendChild(h('div', { class: 'msg user', text }));
@@ -2909,7 +2929,7 @@
     scrollChat();
     state.chatBusy = true;
     $('#chat-send').disabled = true;
-    const r = await callRaw('chat', text);
+    const r = await streamChat(text, thinking);
     state.chatBusy = false;
     $('#chat-send').disabled = false;
     thinking.remove();

@@ -30,7 +30,7 @@ def ollama_version(url: str, timeout: float = 2.0) -> str | None:
     """Ollama's version if it is running on this laptop, else None."""
     try:
         url = llm.ensure_local(url)
-        with urllib.request.urlopen(f"{url}/api/version", timeout=timeout) as r:
+        with urllib.request.urlopen(f"{llm._direct(url)}/api/version", timeout=timeout) as r:
             return str(json.loads(r.read().decode("utf-8", "replace")).get("version") or "?")
     except Exception:  # noqa: BLE001 - not running / not installed
         return None

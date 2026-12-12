@@ -129,9 +129,9 @@ def test_clean_text_fixes_paths(ctx):
 
 def test_best_model_is_picked(monkeypatch):
     monkeypatch.setattr(llm, "installed_models", lambda url, timeout=3.0: ["qwen2.5:3b", "llama3.1:8b"])
-    assert llm.resolve_model("http://localhost:11434", "auto") == "llama3.1:8b"
+    assert llm.resolve_model("http://localhost:11434", "auto") == "qwen2.5:3b"
     monkeypatch.setattr(llm, "installed_models", lambda url, timeout=3.0: ["qwen2.5:7b", "qwen2.5:3b"])
-    assert llm.resolve_model("http://localhost:11434", "auto") == "qwen2.5:7b"
+    assert llm.resolve_model("http://localhost:11434", "auto") == "qwen2.5:3b"
     assert llm.resolve_model("http://localhost:11434", "mistral") == "mistral"   # user's choice wins
     monkeypatch.setattr(llm, "installed_models", lambda url, timeout=3.0: [])
     assert llm.resolve_model("http://localhost:11434", "auto") == llm.FALLBACK_MODEL

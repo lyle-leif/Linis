@@ -38,8 +38,10 @@ TEMP_PAGE_ROWS = 500      # temp items sent to the page (biggest first); the res
 TEMP_SOURCES = 12
 TEMP_IN_USE = 20
 ASK_TIMEOUT = 600         # seconds a job waits for the user's yes/no (then: no)
-CACHES_TTL = 60           # seconds caches_list keeps its answer
+CACHES_TTL = 600          # seconds caches_list keeps its answer (dropped after a clear)
 HIDDEN_TTL = 30           # seconds hidden_list keeps its answer
+HIDDEN_SUMMARY = "hidden_summary.json"
+SUMMARY_STALE = 600       # the Overview shows the saved numbers and re-measures in the background after this
 
 
 class GuiError(Exception):
@@ -109,8 +111,18 @@ class Api:
         self._setup_kwargs = dict(setup_kwargs or {})
         self._startup_reg = startup_reg
         self._ctx = ctx
+        # Changes queue on one thread (one at a time); read-only calls run side by side, so a slow
+        # one never holds up another page; the chat has its own thread (its assistant keeps state).
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="linis-gui")
-        self._conn = None
+        self._read_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="linis-read")
+        self._chat_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="linis-chat")
+        self._local = threading.local()              # one SQLite connection per thread
+        self._db_lock = threading.Lock()
+        self._build_lock = threading.RLock()         # one app / storage measurement at a time
+        self._ch_lock = threading.Lock()             # the streamed chat reply
+        self._ch = {"running": False, "text": "", "reply": None}
+        self._bg_lock = threading.Lock()
+        self._bg: dict[str, threading.Thread] = {}   # background re-measurements for the Overview
         self._agent = None
         self._opener = opener or (lambda t: os.startfile(t))  # noqa: S606 - checked in open_target
         self._uninstall_kwargs = uninstall_kwargs or {}
@@ -150,13 +162,12 @@ class Api:
         self._hr = self._hr_blank()
 
     # ------------------------------------------------------------------ plumbing
-    def _run(self, fn: Callable[[], Any]) -> dict:
+    def _run(self, fn: Callable[[], Any], pool: ThreadPoolExecutor | None = None) -> dict:
         def job():
-            if self._conn is None:
-                self._conn = db.open_db(self._ctx)
+            self.conn  # noqa: B018 - open this thread's connection before the work
             return fn()
         try:
-            out = self._pool.submit(job).result()
+            out = (pool or self._pool).submit(job).result()
             return out if isinstance(out, dict) else {"result": out}
         except GuiError as e:
             return {"error": str(e)}
@@ -164,17 +175,40 @@ class Api:
             audit.log(self._ctx, "gui_error", error=type(e).__name__, detail=traceback.format_exc()[-800:])
             return {"error": f"Something went wrong ({type(e).__name__}). Nothing was changed."}
 
+    def _read(self, fn: Callable[[], Any]) -> dict:
+        """A read-only call: it doesn't wait behind changes or other reads."""
+        return self._run(fn, self._read_pool)
+
+    def _background(self, name: str, fn: Callable[[], Any]) -> None:
+        """Start one re-measurement unless the same one is already running. Never raises."""
+        def job():
+            try:
+                fn()
+            except Exception as e:  # noqa: BLE001
+                audit.log(self._ctx, "gui_error", where=name, error=type(e).__name__)
+
+        with self._bg_lock:
+            t = self._bg.get(name)
+            if t is None or not t.is_alive():
+                t = self._bg[name] = threading.Thread(target=job, name=f"linis-{name}", daemon=True)
+                t.start()
+
     def close(self) -> None:
         self._sc_cancel.set()                         # a running analysis stops after the current picture
         self._ts_cancel.set()                         # temp scan / clean stop between files
         self._tc_cancel.set()
         self._tc_ask.release()
         self._cc_ask.release()
-        self._pool.shutdown(wait=False, cancel_futures=True)
+        for pool in (self._pool, self._read_pool, self._chat_pool):
+            pool.shutdown(wait=False, cancel_futures=True)
 
     @property
     def conn(self):
-        return self._conn
+        c = getattr(self._local, "conn", None)
+        if c is None:
+            with self._db_lock:
+                c = self._local.conn = db.open_db(self._ctx)
+        return c
 
     def _drive(self) -> str:
         return os.path.splitdrive(str(self._ctx.home))[0] or "C:"
@@ -227,7 +261,7 @@ class Api:
                     "top_apps": top_apps, "top_folders": folders, "screens": self._screens_counts(conn),
                     "temp": self._temp_summary(), "caches": self._caches_summary(),
                     "hidden": self._hidden_summary()}
-        return self._run(go)
+        return self._read(go)
 
     def _temp_summary(self) -> dict:
         try:
@@ -238,13 +272,24 @@ class Api:
             return {"old_bytes": 0, "total_bytes": 0, "days": 7, "when": None, "from": None}
 
     def _caches_summary(self) -> dict | None:
-        """Only when caches_list already ran (never runs the tools from the Overview)."""
+        """From memory or the last saved measurement (never runs the tools from the Overview)."""
         cached = self._cl_cache
-        if cached is None:
-            return None
-        rows = cached[1]
+        if cached is not None:
+            when, rows = cached[0], cached[1]
+        else:
+            saved = self._saved_caches()
+            if saved is None:
+                return None
+            when, rows = saved
         return {"total": sum(r["size"] for r in rows if r["available"]),
-                "tools": sum(1 for r in rows if r["available"] and r["size"]), "when": cached[0]}
+                "tools": sum(1 for r in rows if r["available"] and r["size"]), "when": when}
+
+    def _saved_caches(self) -> tuple[float, list[dict]] | None:
+        try:
+            saved = self._dev().load(self._ctx)
+        except Exception:  # noqa: BLE001 - tests may swap dev_caches for a fake without load()
+            return None
+        return (saved[0], [self._cache_out(c) for c in saved[1]]) if saved else None
 
     def _screens_counts(self, conn) -> dict:
         """Cheap counts for the Overview card (no Ollama / OCR checks)."""
@@ -262,15 +307,16 @@ class Api:
     # ------------------------------------------------------------------ storage (read-only)
     def storage_report(self, refresh: bool = False) -> dict:
         def go():
-            rep = None if refresh else storage.load(self._ctx)
-            if rep is None:
-                rep = storage.build_report(self._ctx)
-                storage.save(self._ctx, rep)
+            with self._build_lock:
+                rep = None if refresh else storage.load(self._ctx)
+                if rep is None:
+                    rep = storage.build_report(self._ctx)
+                    storage.save(self._ctx, rep)
             return {"created_at": rep.created_at,
                     "sections": [{"title": s.title, "path": s.path, "total": s.total,
                                   "rows": [{"path": e.path, "size": e.size, "hint": e.hint or "", "estimated": False}
                                            for e in s.entries]} for s in rep.sections]}
-        return self._run(go)
+        return self._read(go)
 
     def folder(self, path: str) -> dict:
         def go():
@@ -286,15 +332,16 @@ class Api:
                     "items": [{"name": i.name, "path": i.path, "is_dir": i.is_dir, "size": i.size,
                                "summary": i.summary, "can_clean": i.can_clean, "estimated": i.estimated}
                               for i in items]}
-        return self._run(go)
+        return self._read(go)
 
     # ------------------------------------------------------------------ apps
     def _report(self, refresh: bool = False) -> apps.AppsReport:
-        rep = None if refresh else apps.load(self._ctx)
-        if rep is None or time.time() - rep.created_at > 24 * 3600:
-            rep = apps.build_report(self._ctx)
-            apps.save(self._ctx, rep)
-        return rep
+        with self._build_lock:
+            rep = None if refresh else apps.load(self._ctx)
+            if rep is None or time.time() - rep.created_at > 24 * 3600:
+                rep = apps.build_report(self._ctx)
+                apps.save(self._ctx, rep)
+            return rep
 
     def _app(self, name: str) -> tuple[apps.AppsReport, apps.App]:
         rep = self._report()
@@ -315,7 +362,7 @@ class Api:
                               "protected": a.protected, "hint": a.hint, "can_uninstall": a.can_uninstall,
                               **self._flags(a)}
                              for a in rep.apps]}
-        return self._run(go)
+        return self._read(go)
 
     @staticmethod
     def _flags(a: apps.App) -> dict:
@@ -342,10 +389,10 @@ class Api:
                     "cache_total": sum(c.size for c in cache if c.ok),
                     "running": [exe for _, exe in apps.running_in(apps.app_folders(a))],
                     **self._flags(a)}
-        return self._run(go)
+        return self._read(go)
 
     def app_is_installed(self, name: str) -> dict:
-        return self._run(lambda: {"installed": apps.still_installed(self._ctx, name)})
+        return self._read(lambda: {"installed": apps.still_installed(self._ctx, name)})
 
     def app_uninstall(self, name: str, typed_name: str = "") -> dict:
         def go():
@@ -394,7 +441,7 @@ class Api:
                     "needs_admin": bool(fp.needs_admin), "blocked": fp.blocked,
                     "typed_name_required": bool(fp.typed_name_required), "total": int(fp.total or 0),
                     "too_big": self._pairs(fp.too_big), "free_now": self._free(), **self._flags(a)}
-        return self._run(go)
+        return self._read(go)
 
     def force_remove(self, name: str, typed_name: str = "", confirm: str = "") -> dict:
         def go():
@@ -467,7 +514,7 @@ class Api:
                     "evict_bytes": recyclebin.eviction_bytes(drive, fits) if fits else 0,
                     "bin_off": cap.nuke_on_delete, "running": running,
                     "kept": [{"path": lo.path, "reason": lo.reason} for lo in targets if not lo.ok]}
-        return self._run(go)
+        return self._read(go)
 
     def move_leftovers(self, name: str, mode: str, confirm: str = "") -> dict:
         def go():
@@ -494,7 +541,7 @@ class Api:
 
     # ------------------------------------------------------------------ recycle bin
     def bin_list(self) -> dict:
-        return self._run(lambda: {"batches": [{"id": b["id"], "label": b.get("label"), "started_at": b["started_at"],
+        return self._read(lambda: {"batches": [{"id": b["id"], "label": b.get("label"), "started_at": b["started_at"],
                                                "items": b.get("items"), "bytes": b.get("bytes", 0)}
                                               for b in cleanup.kept_in_bin(self.conn)]})
 
@@ -518,7 +565,7 @@ class Api:
                 raise GuiError("Linis only opens Settings pages, the Recycle Bin or a folder.")
             self._opener(t)
             return {"ok": True}
-        return self._run(go)
+        return self._read(go)
 
     # ------------------------------------------------------------------ review & clean
     def suggestions(self, min_confidence: str = "low") -> dict:
@@ -540,7 +587,7 @@ class Api:
                             "marked": s["file_id"] in marks, "checked": marks.get(s["file_id"], False)})
             out.sort(key=lambda x: ({"high": 0, "medium": 1}.get(x["confidence"], 2), -x["size"]))
             return {"items": out}
-        return self._run(go)
+        return self._read(go)
 
     @staticmethod
     def _mark_out(r: cleanup.MarkResult) -> dict:
@@ -556,7 +603,7 @@ class Api:
             if self._agent is not None and getattr(self._agent, "pending_overrides", None):
                 return self._mark_out(self._agent.confirm_override([int(i) for i in ids]))
             return self._mark_out(cleanup.mark(self._ctx, self.conn, [int(i) for i in ids], source="gui_override"))
-        return self._run(go)
+        return self._run(go, self._chat_pool)
 
     def unmark(self, ids: list[int]) -> dict:
         return self._run(lambda: {"ok": True, "count": cleanup.unmark(self._ctx, self.conn, [int(i) for i in ids])})
@@ -619,7 +666,7 @@ class Api:
                             "restored": b.get("restored", 0), "purged": b.get("purged", 0),
                             "total_bytes": b.get("total_bytes") or 0})
             return {"batches": out}
-        return self._run(go)
+        return self._read(go)
 
     def scan(self) -> dict:
         def go():
@@ -658,7 +705,7 @@ class Api:
             from linis.core import setup_check
 
             return setup_check.check(self.conn, **self._setup_kwargs)
-        return self._run(go)
+        return self._read(go)
 
     def startup_status(self) -> dict:
         def go():
@@ -666,7 +713,7 @@ class Api:
 
             s = startup.status(self._ctx, reg=self._startup_reg)
             return {"enabled": s.enabled, "current": s.current, "note": s.note}
-        return self._run(go)
+        return self._read(go)
 
     def startup_set(self, on: bool) -> dict:
         """Start with Windows on/off: the tray icon that watches Downloads and only notifies (S18)."""
@@ -689,7 +736,7 @@ class Api:
             st["running"] = self._sc_running()
             st["tags"] = list(screens.TAGS)
             return st
-        return self._run(go)
+        return self._read(go)
 
     def screens_start(self, text_only: bool = False) -> dict:
         text_only = text_only is True or str(text_only).lower() == "true"
@@ -793,7 +840,7 @@ class Api:
                    JOIN files f ON f.id = m.file_id WHERE m.checked = 1""").fetchone()
             return {"items": items, "count": len(items), "query": q, "tag": t,
                     "ticked": {"count": tk[0], "bytes": tk[1]}}
-        return self._run(go)
+        return self._read(go)
 
     def screens_forget(self, confirm: str = "") -> dict:
         def go():
@@ -809,13 +856,13 @@ class Api:
         return self._run(go)
 
     # ------------------------------------------------------------------ assistant
-    def chat(self, text: str) -> dict:
+    def _chat_reply(self, text: str, on_token: Callable[[str], None] | None = None) -> dict:
         def go():
             from linis.core.agent import Agent
 
             if self._agent is None:
                 self._agent = Agent(self._ctx, self.conn)
-            r = self._agent.ask(str(text)[:2000])
+            r = self._agent.ask(str(text)[:2000], **({"on_token": on_token} if on_token else {}))
             pa = getattr(r, "pending_action", None)
             out = {"text": r.text,
                    "tables": [{"title": t.title, "columns": list(t.columns), "rows": [[str(c) for c in row]
@@ -829,7 +876,47 @@ class Api:
                    "model": r.model, "pending_clean": bool(r.pending_clean), "pending_undo": r.pending_undo}
             self._agent.clear_pending()       # the page asks the human; nothing stays armed here
             return out
-        return self._run(go)
+        return self._run(go, self._chat_pool)
+
+    def chat(self, text: str) -> dict:
+        return self._chat_reply(text)
+
+    def chat_start(self, text: str) -> dict:
+        """Like chat, but returns at once; chat_progress() shows the answer as it's written."""
+        with self._ch_lock:
+            if self._ch["running"]:
+                return {"error": "Still answering the last message."}
+            self._ch = {"running": True, "text": "", "reply": None}
+
+        def on_token(piece: str) -> None:
+            with self._ch_lock:
+                self._ch["text"] += piece
+
+        def job():
+            reply = self._chat_reply(text, on_token)
+            with self._ch_lock:
+                self._ch.update(running=False, reply=reply)
+
+        threading.Thread(target=job, name="linis-chat-job", daemon=True).start()
+        return {"started": True}
+
+    def chat_progress(self) -> dict:
+        with self._ch_lock:
+            partial = self._ch["text"].lstrip()
+            if partial.startswith(("{", "<", "```")):        # a tool call being written, not an answer
+                partial = ""
+            return {"running": self._ch["running"], "partial": partial, "reply": self._ch["reply"]}
+
+    def chat_warm(self) -> dict:
+        """Load the chat model while the user is still typing."""
+        def warm():
+            from linis.core import llm
+
+            url = llm.ensure_local(db.get_setting(self.conn, "ollama_url"))
+            llm.warm(url, llm.resolve_model(url, db.get_setting(self.conn, "ollama_model")))
+
+        self._background("warm", warm)
+        return {"ok": True}
 
     @staticmethod
     def _json_safe(v):
@@ -1151,7 +1238,7 @@ class Api:
                 "windows_temp": str(temp_clean.windows_temp(self._ctx))}
 
     def temp_settings_get(self) -> dict:
-        return self._run(self._temp_settings)
+        return self._read(self._temp_settings)
 
     def temp_settings_set(self, key: str, value) -> dict:
         """Keys: older_days, destination, windows, auto. Never / always change only through ids
@@ -1274,9 +1361,16 @@ class Api:
 
     def caches_list(self, refresh=False) -> dict:
         def go():
-            _, rows = self._caches(_yes(refresh))
-            when = self._cl_cache[0] if self._cl_cache else time.time()
-            return {"caches": [dict(r) for r in rows], "measured_at": when,
+            saved = None
+            if not _yes(refresh) and self._cl_cache is None:
+                saved = self._saved_caches()                 # show last time's sizes at once
+            if saved is not None:
+                when, rows = saved
+                stale = time.time() - when >= CACHES_TTL
+            else:
+                _, rows = self._caches(_yes(refresh))
+                when, stale = self._cl_cache[0] if self._cl_cache else time.time(), False
+            return {"caches": [dict(r) for r in rows], "measured_at": when, "stale": stale,
                     "total": sum(r["size"] for r in rows if r["available"])}
         return self._guard(go)
 
@@ -1425,15 +1519,40 @@ class Api:
                 return cached[1], cached[0]
             rows = self._hf().find(self._ctx, self._hidden_env())
             self._hl_cache = (time.time(), rows)
+            self._save_hidden_summary(rows, self._hl_cache[0])
             return rows, self._hl_cache[0]
 
     def _hidden_summary(self) -> dict | None:
-        """Overview line: from the 30 s cache or a quick find(). Never fails (None on error)."""
+        """Overview line: the last numbers at once (re-measured behind when old). Only the very
+        first time does it measure while you wait. Never fails (None on error)."""
         try:
-            rows, when = self._hidden()
-            return {"total": int(self._hf().total_known(rows)), "items": len(rows), "when": when}
+            path = self._ctx.data_dir / HIDDEN_SUMMARY
+            cached = self._hl_cache
+            out = None
+            if cached is not None:
+                out = {"total": int(self._hf().total_known(cached[1])), "items": len(cached[1]), "when": cached[0]}
+            else:
+                try:
+                    d = json.loads(path.read_text(encoding="utf-8"))
+                    out = {"total": int(d["total"]), "items": int(d["items"]), "when": float(d["when"])}
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
+            if out is None:
+                rows, when = self._hidden()
+                return {"total": int(self._hf().total_known(rows)), "items": len(rows), "when": when}
+            if time.time() - out["when"] > SUMMARY_STALE:
+                self._background("hidden", lambda: self._hidden(refresh=True))
+            return out
         except Exception:  # noqa: BLE001 - the Overview must never fail because of this line
             return None
+
+    def _save_hidden_summary(self, rows: list, when: float) -> None:
+        try:
+            self._ctx.data_dir.mkdir(parents=True, exist_ok=True)
+            (self._ctx.data_dir / HIDDEN_SUMMARY).write_text(json.dumps(
+                {"total": int(self._hf().total_known(rows)), "items": len(rows), "when": when}), encoding="utf-8")
+        except (OSError, AttributeError, TypeError):
+            pass
 
     def _hidden_running(self) -> bool:
         with self._hr_lock:
@@ -1531,6 +1650,7 @@ class Api:
         finally:
             with self._hl_lock:
                 self._hl_cache = None                  # sizes / states changed: find again next time
+                (self._ctx.data_dir / HIDDEN_SUMMARY).unlink(missing_ok=True)
             if conn is not None:
                 conn.close()
 

@@ -25,7 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from . import audit, classifier, storage
+from . import audit, classifier, storage, recyclebin
 from .config import Context
 from .installed_apps import PUBLISHERS, app_words
 
@@ -604,7 +604,7 @@ def _walk_dirs(root: str, max_depth: int = 5):
             continue
         for e in entries:
             try:
-                if not e.is_dir(follow_symlinks=False) or is_link(e.path):
+                if not e.is_dir(follow_symlinks=False) or recyclebin.entry_is_reparse(e):
                     continue
             except OSError:
                 continue

@@ -36,6 +36,7 @@ DESTINATIONS = ("permanent", "recycle")
 AUTO_CHOICES = ("off", "weekly")
 LABEL = "Old temporary files"
 PLAN_FILE = "temp_plan.json"
+SUMMARY_FILE = "temp_summary.json"        # the few numbers the Overview needs, without parsing the plan
 PLAN_OPEN_FILES = 8                     # newest files per item asked about while planning (all again at delete time)
 MAX_ITEMS = 150000                      # items kept in a plan (biggest first); the rest are summed only
 
@@ -231,6 +232,28 @@ def _owner_from_files(node: "_Node") -> str:
 def save(ctx: Context, plan: TempPlan) -> None:
     ctx.data_dir.mkdir(parents=True, exist_ok=True)
     (ctx.data_dir / PLAN_FILE).write_text(json.dumps(plan.to_dict()), encoding="utf-8")
+    _save_summary(ctx, plan)
+
+
+def _save_summary(ctx: Context, plan: TempPlan) -> None:
+    try:
+        (ctx.data_dir / SUMMARY_FILE).write_text(json.dumps(
+            {"old_bytes": plan.old_bytes, "total_bytes": plan.total_bytes, "days": plan.days,
+             "when": plan.created_at, "from": "plan"}), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _saved_summary(ctx: Context) -> dict | None:
+    """The summary file, unless the plan was written after it (or either is missing)."""
+    try:
+        path = ctx.data_dir / SUMMARY_FILE
+        if path.stat().st_mtime_ns < (ctx.data_dir / PLAN_FILE).stat().st_mtime_ns:
+            return None
+        d = json.loads(path.read_text(encoding="utf-8"))
+        return {k: d[k] for k in ("old_bytes", "total_bytes", "days", "when", "from")}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def load(ctx: Context) -> TempPlan | None:
@@ -761,8 +784,12 @@ def execute(ctx: Context, conn, plan_: TempPlan, ids: list[int], destination: st
 
 def summary(ctx: Context) -> dict:
     """Cheap numbers for the Overview: from the last plan, else from the storage report."""
+    saved = _saved_summary(ctx)
+    if saved is not None:
+        return saved
     p = load(ctx)
     if p is not None:
+        _save_summary(ctx, p)
         return {"old_bytes": p.old_bytes, "total_bytes": p.total_bytes, "days": p.days,
                 "when": p.created_at, "from": "plan"}
     try:

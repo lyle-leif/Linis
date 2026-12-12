@@ -9,9 +9,8 @@ Rules (PRD S10):
 from __future__ import annotations
 
 import json
+import re
 import socket
-import urllib.error
-import urllib.request
 from typing import Any, Callable
 from urllib.parse import urlparse
 
@@ -20,7 +19,7 @@ KEEP_ALIVE = "10m"
 
 # A bigger context (tool list + history) and a cap on answer length: small models
 # can otherwise ramble until the timeout.
-CHAT_OPTIONS = {"temperature": 0, "num_ctx": 8192, "num_predict": 700, "repeat_penalty": 1.15}
+CHAT_OPTIONS = {"temperature": 0, "num_ctx": 4096, "num_predict": 700, "repeat_penalty": 1.15}
 TOO_SLOW = "The local AI took too long to answer. Try a shorter question, or try again."
 
 NOT_RUNNING = "Ollama isn't running. Start the Ollama app (or run: ollama serve) and try again."
@@ -45,8 +44,17 @@ def ensure_local(url: str) -> str:
     return url.rstrip("/")
 
 
+def _direct(url: str) -> str:
+    """``localhost`` -> ``127.0.0.1`` for the actual connection. Windows tries ``::1`` first and
+    Ollama listens on IPv4 only, which cost about 2 seconds on every single request."""
+    return re.sub(r"(?i)^(https?://)localhost(?=[:/]|$)", r"\g<1>127.0.0.1", url)
+
+
 def _open(url: str, endpoint: str, model: str, payload: dict, timeout: float):
-    req = urllib.request.Request(f"{url}{endpoint}", data=json.dumps(payload).encode(),
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(f"{_direct(url)}{endpoint}", data=json.dumps(payload).encode(),
                                  headers={"Content-Type": "application/json"})
     try:
         return urllib.request.urlopen(req, timeout=timeout)
@@ -89,9 +97,21 @@ def generate(url: str, model: str, system: str, prompt: str, *, timeout: float =
 
 
 # Best first. All free, all run on a 6 GB GPU. Chosen when ollama_model is "auto".
-PREFERRED_MODELS = ("qwen2.5:7b", "llama3.1:8b", "qwen2.5:3b")
+# 3b first: it fits a 6 GB GPU entirely (7b spills onto the CPU), answers about twice as fast and
+# scored the same on devtools/eval_chat (v1.2.1). Bigger models can still be picked in settings.
+PREFERRED_MODELS = ("qwen2.5:3b", "qwen2.5:7b", "llama3.1:8b")
 FALLBACK_MODEL = "qwen2.5:3b"
 _installed_cache: dict[str, list[str]] = {}
+
+
+def warm(url: str, model: str, timeout: float = 90.0) -> None:
+    """Load the model now (no prompt), so the first chat answer doesn't wait for it. Best effort."""
+    url = ensure_local(url)
+    try:
+        _read_json(_open(url, "/api/generate", model,
+                         {"model": model, "keep_alive": KEEP_ALIVE, "options": CHAT_OPTIONS}, timeout))
+    except LLMError:
+        pass
 
 
 def unload(url: str, model: str, timeout: float = 30.0) -> None:
@@ -105,11 +125,14 @@ def unload(url: str, model: str, timeout: float = 30.0) -> None:
 
 def installed_models(url: str, timeout: float = 3.0) -> list[str]:
     """Names of the models Ollama has installed (``/api/tags``); [] if it can't tell."""
+    import urllib.error
+    import urllib.request
+
     url = ensure_local(url)
     if url in _installed_cache:
         return _installed_cache[url]
     try:
-        with urllib.request.urlopen(f"{url}/api/tags", timeout=timeout) as resp:
+        with urllib.request.urlopen(f"{_direct(url)}/api/tags", timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8", "replace"))
         names = [m["name"] for m in data.get("models", []) if isinstance(m, dict) and "name" in m]
     except Exception:

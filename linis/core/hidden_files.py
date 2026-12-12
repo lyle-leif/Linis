@@ -181,16 +181,9 @@ def _root_sizes(drive: str) -> dict[str, int]:
 
 
 def _dir_size(path: str) -> int | None:
-    if not os.path.isdir(path):
-        return None
-    total = 0
-    for dp, dns, fns in os.walk(path):
-        for f in fns:
-            try:
-                total += os.lstat(os.path.join(dp, f)).st_size
-            except OSError:
-                continue
-    return total
+    from . import cleanup
+
+    return cleanup._tree_size(path) if os.path.isdir(path) else None
 
 
 @dataclass

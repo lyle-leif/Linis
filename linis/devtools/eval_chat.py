@@ -283,7 +283,7 @@ def run_model(model: str, ctx, conn, home) -> tuple[int, int, list[str], float]:
 
 def main(argv: list[str]) -> int:
     models = argv or ["qwen2.5:7b", "llama3.1:8b", "qwen2.5:3b"]
-    with tempfile.TemporaryDirectory(prefix="linis-eval-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="linis-eval-", ignore_cleanup_errors=True) as tmp:
         ctx, conn, home = setup(Path(tmp))
         for m in models:
             ok, n, fails, secs = run_model(m, ctx, conn, home)

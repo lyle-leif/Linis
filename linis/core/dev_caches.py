@@ -56,7 +56,9 @@ import re
 import shutil
 import stat
 import subprocess
-from dataclasses import dataclass, field
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable
 
@@ -162,7 +164,7 @@ def _empty_folder(ctx: Context, folder: Path | None) -> None:
     if recyclebin.is_reparse_point(folder):
         return
     for e in list(os.scandir(folder)):
-        if recyclebin.is_reparse_point(e.path):
+        if recyclebin.entry_is_reparse(e):
             continue
         if e.is_dir(follow_symlinks=False):
             shutil.rmtree(e.path, ignore_errors=True)
@@ -294,8 +296,38 @@ def _folder(out: str) -> str | None:
     return line if line and os.path.isabs(line) else None
 
 
+SIZE_THREADS = 8
+SIZE_SPLIT = 64    # split a big folder into at least this many subfolders, sized side by side
+
+
 def _size(path: str | None) -> int:
-    return cleanup._tree_size(path) if path and os.path.exists(path) else 0
+    """Bytes in a cache folder. Subfolders are measured in parallel; links are never followed."""
+    if not path or not os.path.exists(path):
+        return 0
+    if not os.path.isdir(path) or recyclebin.is_reparse_point(path):
+        return cleanup._tree_size(path)
+    total, todo = 0, [path]
+    for _ in range(4):                     # go down until there's enough to share out
+        if len(todo) >= SIZE_SPLIT:
+            break
+        below: list[str] = []
+        for d in todo:
+            try:
+                with os.scandir(d) as it:
+                    for e in it:
+                        if recyclebin.entry_is_reparse(e):
+                            continue
+                        if e.is_dir(follow_symlinks=False):
+                            below.append(e.path)
+                        else:
+                            total += e.stat(follow_symlinks=False).st_size
+            except OSError:
+                pass
+        todo = below
+        if not todo:
+            return total
+    with ThreadPoolExecutor(max_workers=SIZE_THREADS) as pool:
+        return total + sum(pool.map(cleanup._tree_size, todo))
 
 
 def _tail(text: str) -> str:
@@ -394,114 +426,167 @@ def find(ctx: Context, *, runner: Runner | None = None, which: Callable[[str], s
         except Exception as e:  # noqa: BLE001 - one broken tool must not break the list
             return 1, str(e)
 
-    out: list[Cache] = []
-
-    # npm / pnpm / yarn
-    for tool, find_args, clear_args, label in (
-            ("npm", ["config", "get", "cache"], ["cache", "clean", "--force"], "npm cache"),
-            ("pnpm", ["store", "path"], ["store", "prune"], "pnpm store"),
-            ("yarn", ["cache", "dir"], ["cache", "clean"], "yarn cache")):
+    # Each tool is asked (and its folder sized) on its own thread; the order of rows stays fixed.
+    def js_tool(tool: str, find_args: list[str], clear_args: list[str], label: str) -> list[Cache]:
         exe = which(tool)
         if not exe:
-            out.append(Cache(tool, label, False, None, 0, None))
-            continue
+            return [Cache(tool, label, False, None, 0, None)]
         code, txt = call([exe, *find_args])
         path = _folder(txt) if code == 0 else None
-        out.append(Cache(tool, label, True, path, _size(path), [exe, *clear_args], exe=exe,
-                         note="" if path else "Couldn't read where its cache is."))
+        return [Cache(tool, label, True, path, _size(path), [exe, *clear_args], exe=exe,
+                      note="" if path else "Couldn't read where its cache is.")]
 
-    # pip: py launcher first, then pip on PATH only if its folder differs
-    py, pip = which("py"), which("pip")
-    pip_rows: list[Cache] = []
-    seen: set[str] = set()
-    if py:
-        code, txt = call([py, "-m", "pip", "cache", "dir"])
-        path = _folder(txt) if code == 0 else None
-        _, ver = call([py, "-c", PY_VERSION_CODE])
-        ver = _first_line(ver)
-        mm = ".".join(ver.split(".")[:2]) if re.match(r"^\d+\.\d+", ver) else ""
-        pip_rows.append(Cache("pip", f"pip cache (Python {mm})" if mm else "pip cache", True, path, _size(path),
-                              [py, "-m", "pip", "cache", "purge"], exe=py,
-                              note=f"Python {ver} (py launcher)" if mm else "py launcher"))
-        if path:
-            seen.add(_sane(path))
-    if pip:
-        code, txt = call([pip, "cache", "dir"])
-        path = _folder(txt) if code == 0 else None
-        if not (path and _sane(path) in seen) and not (path is None and pip_rows):
-            _, vtxt = call([pip, "--version"])
-            m = re.search(r"\(python ([\d.]+)\)", vtxt)
-            ver = m.group(1) if m else ""
-            mm = ".".join(ver.split(".")[:2]) if ver else ""
+    def pip_tool() -> list[Cache]:
+        # pip: py launcher first, then pip on PATH only if its folder differs
+        py, pip = which("py"), which("pip")
+        pip_rows: list[Cache] = []
+        seen: set[str] = set()
+        if py:
+            code, txt = call([py, "-m", "pip", "cache", "dir"])
+            path = _folder(txt) if code == 0 else None
+            _, ver = call([py, "-c", PY_VERSION_CODE])
+            ver = _first_line(ver)
+            mm = ".".join(ver.split(".")[:2]) if re.match(r"^\d+\.\d+", ver) else ""
             pip_rows.append(Cache("pip", f"pip cache (Python {mm})" if mm else "pip cache", True, path, _size(path),
-                                  [pip, "cache", "purge"], exe=pip,
-                                  note=f"pip on PATH (Python {ver})" if ver else "pip on PATH"))
-    out.extend(pip_rows or [Cache("pip", "pip cache", False, None, 0, None)])
+                                  [py, "-m", "pip", "cache", "purge"], exe=py,
+                                  note=f"Python {ver} (py launcher)" if mm else "py launcher"))
+            if path:
+                seen.add(_sane(path))
+        if pip:
+            code, txt = call([pip, "cache", "dir"])
+            path = _folder(txt) if code == 0 else None
+            if not (path and _sane(path) in seen) and not (path is None and pip_rows):
+                _, vtxt = call([pip, "--version"])
+                m = re.search(r"\(python ([\d.]+)\)", vtxt)
+                ver = m.group(1) if m else ""
+                mm = ".".join(ver.split(".")[:2]) if ver else ""
+                pip_rows.append(Cache("pip", f"pip cache (Python {mm})" if mm else "pip cache", True, path, _size(path),
+                                      [pip, "cache", "purge"], exe=pip,
+                                      note=f"pip on PATH (Python {ver})" if ver else "pip on PATH"))
+        return pip_rows or [Cache("pip", "pip cache", False, None, 0, None)]
 
-    # NuGet
-    dotnet = which("dotnet")
-    if dotnet:
-        code, txt = call([dotnet, "nuget", "locals", "all", "--list"])
-        folders: dict[str, str] = {}
-        for line in txt.splitlines() if code == 0 else []:
-            m = re.match(r"^\s*(?:info\s*:\s*)?([\w-]+):\s*(.+?)\s*$", line)
-            if m and os.path.isabs(m.group(2)):
-                folders[m.group(1)] = m.group(2)
-        uniq = {(_sane(v) or v): v for v in folders.values()}
-        size = sum(_size(v) for v in uniq.values())
-        main = folders.get("global-packages") or next(iter(folders.values()), None)
-        out.append(Cache("nuget", "NuGet caches", True, main, size, [dotnet, "nuget", "locals", "all", "--clear"],
-                         hint=NUGET_HINT, note=", ".join(folders) if folders else "", exe=dotnet))
-    else:
-        out.append(Cache("nuget", "NuGet caches", False, None, 0, None, hint=NUGET_HINT))
-
-    # Gradle (hint only)
-    gc = gradle_caches(ctx)
-    g_ok = gc.is_dir() or bool(which("gradle"))
-    out.append(Cache("gradle", "Gradle caches", g_ok, str(gc) if gc.is_dir() else None,
-                     _size(str(gc)) if gc.is_dir() else 0, None, hint=GRADLE_HINT))
-
-    # Docker
-    docker = which("docker")
-    if docker:
-        code, txt = call([docker, "system", "df"])
-        hint = DOCKER_HINT
-        size = recl = 0
-        if code == 0:
-            size, recl = _docker_df(txt)
+    def nuget_tool() -> list[Cache]:
+        out: list[Cache] = []
+        # NuGet
+        dotnet = which("dotnet")
+        if dotnet:
+            code, txt = call([dotnet, "nuget", "locals", "all", "--list"])
+            folders: dict[str, str] = {}
+            for line in txt.splitlines() if code == 0 else []:
+                m = re.match(r"^\s*(?:info\s*:\s*)?([\w-]+):\s*(.+?)\s*$", line)
+                if m and os.path.isabs(m.group(2)):
+                    folders[m.group(1)] = m.group(2)
+            uniq = {(_sane(v) or v): v for v in folders.values()}
+            size = sum(_size(v) for v in uniq.values())
+            main = folders.get("global-packages") or next(iter(folders.values()), None)
+            out.append(Cache("nuget", "NuGet caches", True, main, size, [dotnet, "nuget", "locals", "all", "--clear"],
+                             hint=NUGET_HINT, note=", ".join(folders) if folders else "", exe=dotnet))
         else:
-            hint = "Docker isn't running right now: start Docker Desktop to see and clear its data. " + DOCKER_HINT
-        vhdx = (ctx.home / "AppData" / "Local" / "Docker" / "wsl")
-        out.append(Cache("docker", "Docker data", True, str(vhdx) if vhdx.is_dir() else None, size,
-                         [docker, "system", "prune", "-f"], hint=hint,
-                         note=f"{size_text(recl)} reclaimable" if code == 0 else "", exe=docker,
-                         options=dict(OPTIONS["docker"])))
-    else:
-        out.append(Cache("docker", "Docker data", False, None, 0, None, hint=DOCKER_HINT,
-                         options=dict(OPTIONS["docker"])))
+            out.append(Cache("nuget", "NuGet caches", False, None, 0, None, hint=NUGET_HINT))
+        return out
 
-    # Ollama
-    ollama = which("ollama")
-    models_dir = (Path(os.environ["OLLAMA_MODELS"]) if (not ctx.sandbox and os.environ.get("OLLAMA_MODELS"))
-                  else ctx.home / ".ollama" / "models")
-    if ollama:
-        code, txt = call([ollama, "list"])
-        items = _ollama_items(txt) if code == 0 else []
-        out.append(Cache("ollama", "Ollama models", True, str(models_dir) if models_dir.is_dir() else None,
-                         sum(i.size for i in items), None, items=items, exe=ollama,
-                         hint="" if code == 0 else "Ollama isn't answering: start Ollama to list its models."))
-    else:
-        out.append(Cache("ollama", "Ollama models", False, None, 0, None, items=[]))
 
-    # Hugging Face
-    hub = hf_hub(ctx)
-    if hub.is_dir() and not recyclebin.is_reparse_point(str(hub)):
-        out.append(Cache("huggingface", "Hugging Face models", True, str(hub), _size(str(hub)), None,
-                         items=_hf_items(hub),
-                         note="Picked model folders go to the Recycle Bin when they fit."))
-    else:
-        out.append(Cache("huggingface", "Hugging Face models", False, None, 0, None, items=[]))
+    def gradle_tool() -> list[Cache]:
+        out: list[Cache] = []
+        # Gradle (hint only)
+        gc = gradle_caches(ctx)
+        g_ok = gc.is_dir() or bool(which("gradle"))
+        out.append(Cache("gradle", "Gradle caches", g_ok, str(gc) if gc.is_dir() else None,
+                         _size(str(gc)) if gc.is_dir() else 0, None, hint=GRADLE_HINT))
+        return out
+
+
+    def docker_tool() -> list[Cache]:
+        out: list[Cache] = []
+        # Docker
+        docker = which("docker")
+        if docker:
+            code, txt = call([docker, "system", "df"])
+            hint = DOCKER_HINT
+            size = recl = 0
+            if code == 0:
+                size, recl = _docker_df(txt)
+            else:
+                hint = "Docker isn't running right now: start Docker Desktop to see and clear its data. " + DOCKER_HINT
+            vhdx = (ctx.home / "AppData" / "Local" / "Docker" / "wsl")
+            out.append(Cache("docker", "Docker data", True, str(vhdx) if vhdx.is_dir() else None, size,
+                             [docker, "system", "prune", "-f"], hint=hint,
+                             note=f"{size_text(recl)} reclaimable" if code == 0 else "", exe=docker,
+                             options=dict(OPTIONS["docker"])))
+        else:
+            out.append(Cache("docker", "Docker data", False, None, 0, None, hint=DOCKER_HINT,
+                             options=dict(OPTIONS["docker"])))
+        return out
+
+
+    def ollama_tool() -> list[Cache]:
+        out: list[Cache] = []
+        # Ollama
+        ollama = which("ollama")
+        models_dir = (Path(os.environ["OLLAMA_MODELS"]) if (not ctx.sandbox and os.environ.get("OLLAMA_MODELS"))
+                      else ctx.home / ".ollama" / "models")
+        if ollama:
+            code, txt = call([ollama, "list"])
+            items = _ollama_items(txt) if code == 0 else []
+            out.append(Cache("ollama", "Ollama models", True, str(models_dir) if models_dir.is_dir() else None,
+                             sum(i.size for i in items), None, items=items, exe=ollama,
+                             hint="" if code == 0 else "Ollama isn't answering: start Ollama to list its models."))
+        else:
+            out.append(Cache("ollama", "Ollama models", False, None, 0, None, items=[]))
+        return out
+
+
+    def hf_tool() -> list[Cache]:
+        out: list[Cache] = []
+        # Hugging Face
+        hub = hf_hub(ctx)
+        if hub.is_dir() and not recyclebin.is_reparse_point(str(hub)):
+            out.append(Cache("huggingface", "Hugging Face models", True, str(hub), _size(str(hub)), None,
+                             items=_hf_items(hub),
+                             note="Picked model folders go to the Recycle Bin when they fit."))
+        else:
+            out.append(Cache("huggingface", "Hugging Face models", False, None, 0, None, items=[]))
+        return out
+
+
+    jobs: list[Callable[[], list[Cache]]] = [
+        lambda: js_tool("npm", ["config", "get", "cache"], ["cache", "clean", "--force"], "npm cache"),
+        lambda: js_tool("pnpm", ["store", "path"], ["store", "prune"], "pnpm store"),
+        lambda: js_tool("yarn", ["cache", "dir"], ["cache", "clean"], "yarn cache"),
+        pip_tool, nuget_tool, gradle_tool, docker_tool, ollama_tool, hf_tool]
+    with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+        out = [c for rows in pool.map(lambda job: job(), jobs) for c in rows]
+    _save(ctx, out)
     return out
+
+
+# ------------------------------------------------------------------ the saved result
+CACHE_FILE = "caches.json"
+
+
+def _save(ctx: Context, caches: list[Cache]) -> None:
+    """Keep the last measurement so the page can show it at once next time."""
+    try:
+        ctx.data_dir.mkdir(parents=True, exist_ok=True)
+        tmp = ctx.data_dir / (CACHE_FILE + ".tmp")
+        tmp.write_text(json.dumps({"when": time.time(), "caches": [asdict(c) for c in caches]}), encoding="utf-8")
+        os.replace(tmp, ctx.data_dir / CACHE_FILE)
+    except OSError:
+        pass
+
+
+def load(ctx: Context) -> tuple[float, list[Cache]] | None:
+    """(measured at, caches) from last time. For showing only: clear() measures again itself."""
+    try:
+        data = json.loads((ctx.data_dir / CACHE_FILE).read_text(encoding="utf-8"))
+        rows = []
+        for d in data["caches"]:
+            items = d.get("items")
+            d["items"] = None if items is None else [CacheItem(**i) for i in items]
+            rows.append(Cache(**d))
+        return float(data["when"]), rows
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def items_for(ctx: Context, tool: str, *, runner: Runner | None = None,

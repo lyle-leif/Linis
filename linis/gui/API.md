@@ -121,7 +121,7 @@ own thread with its own SQLite connection. Progress is kept in a lock-protected 
 - `screens_forget(confirm)` requires `confirm == "forget"` (typed by the user; case and surrounding spaces are ignored). It erases the stored text, captions, tags and thumbnails, then refreshes the suggestions. The screenshots themselves are untouched. Returns `{"forgotten": n}`. Refused while a run is going.
 
 ## Chat
-`chat(text)` returns `{"text", "tables": [{"title", "columns", "rows"}], "pending_action": {"kind", "app", "target", "summary", "needs_typed_name", "options"} | null, "overrides": [{"id", "name", "evidence"}], "model"}`
+`chat_start(text)` → `{started}` then `chat_progress()` → `{running, partial, reply}` (poll; `reply` is the `chat` shape) show the answer as it's written; `chat_warm()` loads the model early. `chat(text)` returns `{"text", "tables": [{"title", "columns", "rows"}], "pending_action": {"kind", "app", "target", "summary", "needs_typed_name", "options"} | null, "overrides": [{"id", "name", "evidence"}], "model"}`
 
 The UI acts on `pending_action`, and every action asks first:
 - `remove_app` opens the Apps removal wizard for `app`.

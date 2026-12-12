@@ -598,7 +598,7 @@ def _tree_size(path: str) -> int:
             with os.scandir(d) as it:
                 for e in it:
                     try:
-                        if recyclebin.is_reparse_point(e.path):
+                        if recyclebin.entry_is_reparse(e):
                             continue
                         if e.is_dir(follow_symlinks=False):
                             stack.append(e.path)

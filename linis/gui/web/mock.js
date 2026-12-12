@@ -503,6 +503,7 @@
   const hiddenPreflight = () => ({ ok: true, warning: null, block: null });
 
   let startupOn = false;
+  let mockChat = { running: false, partial: '', reply: null };
   const api = {
     async setup_check() {
       await wait(400);
@@ -897,6 +898,17 @@
       ] };
     },
     async scan() { await wait(4000); return { files: 184501, seconds: 4.0, suggestions: suggestions.length }; },
+    async chat_warm() { return { ok: true }; },
+    async chat_start(text) {
+      const job = mockChat = { running: true, partial: '', reply: null };
+      this.chat(text).then(async (r) => {
+        const words = String(r.text || '').split(/(?<= )/);
+        for (const w of words.slice(0, 80)) { job.partial += w; await wait(40); }
+        job.reply = r; job.running = false;
+      });
+      return { started: true };
+    },
+    async chat_progress() { return { ...mockChat }; },
     async chat(text) {
       await wait(1400);
       const t = text.toLowerCase();

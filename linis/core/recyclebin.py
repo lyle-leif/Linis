@@ -35,7 +35,13 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
-from send2trash import send2trash
+
+
+def send2trash(path: str) -> None:
+    """Loaded on first use: it costs about 0.2 s to import, and most commands never delete."""
+    from send2trash import send2trash as real
+
+    real(path)
 
 _EPOCH_DIFF = 11644473600  # seconds between 1601-01-01 and 1970-01-01
 
@@ -278,6 +284,18 @@ def is_reparse_point(path: str | os.PathLike[str]) -> bool:
     except OSError:
         return False
     return bool(getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT) or stat.S_ISLNK(st.st_mode)
+
+
+def entry_is_reparse(entry: os.DirEntry) -> bool:
+    """Like is_reparse_point, but from what the folder listing already returned (no extra
+    disk call on Windows). Unreadable counts as a link, so it is never followed."""
+    try:
+        if entry.is_symlink():
+            return True
+        return bool(getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0)
+                    & FILE_ATTRIBUTE_REPARSE_POINT)
+    except OSError:
+        return True
 
 
 def _unlink(path: str) -> None:

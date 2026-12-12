@@ -259,11 +259,28 @@ def _print_tables(tables) -> None:
         console.print(t)
 
 
+def _ask_streaming(agent, text: str):
+    """Ask, showing the answer as it's written; the finished reply is printed by the caller."""
+    from rich.live import Live
+    from rich.markdown import Markdown
+    from rich.spinner import Spinner
+
+    said: list[str] = []
+    wait = Spinner("dots", "[silver]thinking (local AI on this laptop)…")
+    with Live(wait, console=console, transient=True, refresh_per_second=8) as live:
+        def on_token(piece: str) -> None:
+            said.append(piece)
+            so_far = "".join(said).lstrip()
+            if so_far and not so_far.startswith(("{", "<", "```")):
+                live.update(Markdown(so_far))
+
+        return agent.ask(text, on_token=on_token)
+
+
 def _ask(agent, text: str) -> None:
     from rich.markdown import Markdown
 
-    with console.status("[silver]thinking (local AI on this laptop)…"):
-        reply = agent.ask(text)
+    reply = _ask_streaming(agent, text)
     _print_tables(getattr(reply, "tables", None))
     pa = getattr(reply, "pending_action", None)
     if reply.text and not (pa is not None and pa.kind in ("remove_app", "force_remove")
@@ -297,8 +314,7 @@ def chat() -> None:
         "It can look, scan and tick files, and it will argue with you if something looks important.\n"
         "[warn]Nothing is removed without your answer[/] (y, a choice, or typing delete for anything permanent). "
         "Undo works for what's in the Recycle Bin.\n"
-        "[muted]Type /help for commands, /exit to leave.[/]"
-        + ("\n[muted]Tip: for smarter answers run[/] ollama pull qwen2.5:7b" if model == "qwen2.5:3b" else ""),
+        "[muted]Type /help for commands, /exit to leave.[/]",
         border_style="grey30"))
     agent = _make_agent(ctx, conn)
     while True:

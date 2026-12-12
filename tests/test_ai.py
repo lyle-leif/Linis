@@ -68,7 +68,7 @@ def test_explain_and_cache(ctx, scanned, ollama):
     i = fid(scanned, "DiscordSetup.exe")
     r = ai_summary.explain(ctx, scanned, i)
     assert r.verdict == "probably safe to delete" and "Discord" in r.summary and not r.cached
-    assert ollama.requests[0]["url"].startswith("http://localhost:11434/")
+    assert ollama.requests[0]["url"].startswith("http://127.0.0.1:11434/")
     sent = ollama.requests[0]["body"]
     assert sent["model"] == "qwen2.5:3b" and "<file>" in sent["prompt"] and "DiscordSetup.exe" in sent["prompt"]
     r2 = ai_summary.explain(ctx, scanned, i)

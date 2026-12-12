@@ -19,6 +19,7 @@ import difflib
 import hashlib
 import io
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -281,17 +282,21 @@ def candidates(ctx: Context, conn: sqlite3.Connection) -> list[sqlite3.Row]:
     """Scanned screenshots: label 'screenshot', or any image inside the Screenshots folder."""
     shots = ctx.folders.get("Screenshots")
     rows = conn.execute("SELECT * FROM files WHERE cloud_only = 0 AND size > 0").fetchall()
+    # The folder is resolved once; file paths come from the scanner (real folders, links never
+    # followed), so comparing the text is enough and saves a disk lookup per picture.
+    roots: tuple[str, ...] = ()
+    if shots is not None:
+        forms = {os.path.abspath(shots)}
+        try:
+            forms.add(str(Path(shots).resolve()))
+        except OSError:
+            pass
+        roots = tuple(os.path.normcase(f).rstrip("\\/") + os.sep for f in forms)
     out = []
     for r in rows:
-        ext = (r["ext"] or "").lower()
-        if ext not in IMAGE_EXT:
+        if (r["ext"] or "").lower() not in IMAGE_EXT:
             continue
-        inside = False
-        if shots is not None:
-            try:
-                inside = Path(r["path"]).resolve().is_relative_to(Path(shots).resolve())
-            except (OSError, ValueError):
-                inside = False
+        inside = bool(roots) and os.path.normcase(os.path.abspath(r["path"])).startswith(roots)
         if r["label"] == "screenshot" or inside:
             out.append(r)
     return out

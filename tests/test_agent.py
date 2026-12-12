@@ -155,11 +155,11 @@ def test_tool_call_result_answer_loop(ctx, scanned, no_http):
 def test_history_and_grounding_every_turn(ctx, scanned, no_http):
     fake = ScriptedLLM({"content": "Hello."}, {"content": "Still here."})
     a = Agent(ctx, scanned, llm=fake)
-    a.ask("hi")
+    a.ask("tell me something")
     a.ask("again")
     second = fake.sent[1]
     assert sum(1 for m in second if m["role"] == "system" and "Linis right now" in m["content"]) == 1
-    assert [m["content"] for m in second if m["role"] in ("user", "assistant")] == ["hi", "Hello.", "again"]
+    assert [m["content"] for m in second if m["role"] in ("user", "assistant")] == ["tell me something", "Hello.", "again"]
 
 
 # --------------------------------------------------------------------------- #
@@ -365,27 +365,27 @@ def test_secret_and_protected_contents_never_sent(ctx, scanned, sandbox, no_http
 def test_non_local_url_refused(ctx, scanned, monkeypatch, url):
     fake = FakeOllamaHTTP()
     monkeypatch.setattr(urllib.request, "urlopen", fake)
-    r = Agent(ctx, scanned, url=url).ask("hello")
+    r = Agent(ctx, scanned, url=url).ask("tell me something")
     assert r.error == "not_local" and "local" in r.text and "Slash commands" in r.text
     with pytest.raises(llm.LLMError, match="local"):
         llm.chat(url, "qwen2.5:3b", [{"role": "user", "content": "hi"}])
     assert fake.requests == []
     db.set_setting(scanned, "ollama_url", url)
-    assert Agent(ctx, scanned, llm=ScriptedLLM()).ask("hi").error == "not_local"
+    assert Agent(ctx, scanned, llm=ScriptedLLM()).ask("tell me something").error == "not_local"
 
 
 def test_ollama_down_falls_back(ctx, scanned, monkeypatch):
     monkeypatch.setattr(urllib.request, "urlopen", FakeOllamaHTTP(error=urllib.error.URLError("refused")))
-    r = Agent(ctx, scanned).ask("hello")
+    r = Agent(ctx, scanned).ask("tell me something")
     assert r.error == "not_running" and "ollama serve" in r.text and "Slash commands still work" in r.text
-    r = Agent(ctx, scanned, llm=ScriptedLLM(llm.LLMError("x", "not_running"))).ask("hi")
+    r = Agent(ctx, scanned, llm=ScriptedLLM(llm.LLMError("x", "not_running"))).ask("tell me something")
     assert "ollama serve" in r.text
 
 
 def test_model_missing(ctx, scanned, monkeypatch):
     err = urllib.error.HTTPError("http://localhost:11434/api/chat", 404, "not found", {}, None)
     monkeypatch.setattr(urllib.request, "urlopen", FakeOllamaHTTP(error=err))
-    r = Agent(ctx, scanned).ask("hello")
+    r = Agent(ctx, scanned).ask("tell me something")
     assert r.error == "model_missing" and "ollama pull qwen2.5:3b" in r.text
 
 
@@ -416,7 +416,7 @@ def test_llm_chat_streaming(monkeypatch):
 # --------------------------------------------------------------------------- #
 def test_every_tool_call_audited(ctx, scanned, no_http):
     fake = ScriptedLLM(*tools_then(call("status"), call("list_marks"), call("nope", x=1), call("mark", ids="x")))
-    Agent(ctx, scanned, llm=fake).ask("hi")
+    Agent(ctx, scanned, llm=fake).ask("tell me something")
     entries = audit.read(ctx, "agent_tool")
     assert [e["name"] for e in entries] == ["status", "list_marks", "nope", "mark"]
     assert [e["ok"] for e in entries] == [True, True, False, False]

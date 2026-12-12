@@ -106,7 +106,7 @@ It **cannot delete**. When it wants to clean, Linis shows you the normal `linis 
 
 Common questions are answered by Linis's own code with **real tables** (no made-up numbers): *"what eats my storage?"*, *"show all"*, *"what's inside Temp?"*, *"what's inside that?"*, *"is it safe to delete it?"*, *"what can I clean?"*. The assistant remembers what you were talking about, so "that" and "it" work. Asking it to tick a file by name ("tick thesis.docx", "mark it anyway") always goes through Linis's safety checks, which tick it, refuse it, or argue with the evidence and wait for your y.
 
-Model: `auto` picks the best one you have installed (`qwen2.5:7b` → `llama3.1:8b` → `qwen2.5:3b`; all free). Get the recommended one with `ollama pull qwen2.5:7b`, or choose your own with `linis config set ollama_model <name>`.
+Model: `auto` picks the best fit you have installed (`qwen2.5:3b` → `qwen2.5:7b` → `llama3.1:8b`; all free). Get the recommended one with `ollama pull qwen2.5:3b`, or choose your own with `linis config set ollama_model <name>`.
 
 ## Apps that use your space
 
@@ -207,6 +207,12 @@ linis system restore-points          # measure only
 - The page file is explained but never changed.
 
 In the app it's the **Big hidden files** card on the Clean page.
+
+## Speed (v1.2.1)
+
+Folder sizes use what Windows' folder listing already returns, the developer tools are asked side by side, and the app answers read-only pages in parallel while changes still run one at a time. The Overview and the Clean page show the last measured sizes at once and re-measure in the background. The chat answers greetings without the AI, shows replies as they're written, and loads the model when you open it. `python -m linis.devtools.bench` times the slow spots without changing anything.
+
+"auto" now picks `qwen2.5:3b` first: it fits a 6 GB GPU completely and scored the same as `qwen2.5:7b` on `linis.devtools.eval_chat`. You can still choose a bigger model in the settings.
 
 ## Optional: AI summaries (local)
 

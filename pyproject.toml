@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "linis"
-version = "1.2.0"
+version = "1.2.1"
 description = "Linis — a local, safety-first cleanup tool for a Windows developer laptop."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -26,7 +26,7 @@ screens = ["pillow>=11", "winrt-runtime", "winrt-Windows.Media.Ocr", "winrt-Wind
            "winrt-Windows.Globalization"]
 
 [project.scripts]
-linis = "linis.cli.main:run"
+linis = "linis.cli.entry:run"
 
 [tool.setuptools.packages.find]
 include = ["linis*"]

@@ -1,4 +1,4 @@
 """linis-cli.exe: the terminal command."""
-from linis.cli.main import run
+from linis.cli.entry import run
 
 run()
