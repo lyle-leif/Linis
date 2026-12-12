@@ -137,3 +137,18 @@ def test_chat_actions_come_back_unarmed(api):
 def test_errors_are_plain_words(api):
     r = api.undo(999999)
     assert "error" in r
+
+
+def test_webview_folder_is_per_process_and_sweeps_ended_ones(ctx):
+    import os
+
+    from linis.gui import app
+
+    base = ctx.data_dir / "webview"
+    for name in ("111", "222", "notes"):
+        (base / name / "EBWebView").mkdir(parents=True)
+    assert app.profile_dir(ctx, running=set()) == str(base / str(os.getpid()))
+    assert (base / "111").exists()          # no process list: nothing is removed
+    app.profile_dir(ctx, running={222, os.getpid()})
+    assert not (base / "111").exists()
+    assert (base / "222").exists() and (base / "notes").exists()

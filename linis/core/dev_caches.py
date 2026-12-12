@@ -296,6 +296,7 @@ def _folder(out: str) -> str | None:
     return line if line and os.path.isabs(line) else None
 
 
+SLOW_TO_ASK = ("npm", "pnpm", "yarn", "pip")
 SIZE_THREADS = 8
 SIZE_SPLIT = 64    # split a big folder into at least this many subfolders, sized side by side
 
@@ -426,6 +427,18 @@ def find(ctx: Context, *, runner: Runner | None = None, which: Callable[[str], s
         except Exception as e:  # noqa: BLE001 - one broken tool must not break the list
             return 1, str(e)
 
+    # Asking npm or pip where its cache is takes seconds. The folders they named last time are
+    # measured meanwhile, and that size is used only if the tool names the same folder again.
+    saved = load(ctx)
+    before = {_sane(c.path): c.path for c in (saved[1] if saved else [])
+              if c.tool in SLOW_TO_ASK and c.path}
+    early_pool = ThreadPoolExecutor(max_workers=max(1, len(before)))
+    early = {key: early_pool.submit(_size, path) for key, path in before.items()}
+
+    def measure(path: str | None) -> int:
+        started = early.get(_sane(path))
+        return started.result() if started else _size(path)
+
     # Each tool is asked (and its folder sized) on its own thread; the order of rows stays fixed.
     def js_tool(tool: str, find_args: list[str], clear_args: list[str], label: str) -> list[Cache]:
         exe = which(tool)
@@ -433,7 +446,7 @@ def find(ctx: Context, *, runner: Runner | None = None, which: Callable[[str], s
             return [Cache(tool, label, False, None, 0, None)]
         code, txt = call([exe, *find_args])
         path = _folder(txt) if code == 0 else None
-        return [Cache(tool, label, True, path, _size(path), [exe, *clear_args], exe=exe,
+        return [Cache(tool, label, True, path, measure(path), [exe, *clear_args], exe=exe,
                       note="" if path else "Couldn't read where its cache is.")]
 
     def pip_tool() -> list[Cache]:
@@ -447,7 +460,7 @@ def find(ctx: Context, *, runner: Runner | None = None, which: Callable[[str], s
             _, ver = call([py, "-c", PY_VERSION_CODE])
             ver = _first_line(ver)
             mm = ".".join(ver.split(".")[:2]) if re.match(r"^\d+\.\d+", ver) else ""
-            pip_rows.append(Cache("pip", f"pip cache (Python {mm})" if mm else "pip cache", True, path, _size(path),
+            pip_rows.append(Cache("pip", f"pip cache (Python {mm})" if mm else "pip cache", True, path, measure(path),
                                   [py, "-m", "pip", "cache", "purge"], exe=py,
                                   note=f"Python {ver} (py launcher)" if mm else "py launcher"))
             if path:
@@ -460,7 +473,7 @@ def find(ctx: Context, *, runner: Runner | None = None, which: Callable[[str], s
                 m = re.search(r"\(python ([\d.]+)\)", vtxt)
                 ver = m.group(1) if m else ""
                 mm = ".".join(ver.split(".")[:2]) if ver else ""
-                pip_rows.append(Cache("pip", f"pip cache (Python {mm})" if mm else "pip cache", True, path, _size(path),
+                pip_rows.append(Cache("pip", f"pip cache (Python {mm})" if mm else "pip cache", True, path, measure(path),
                                       [pip, "cache", "purge"], exe=pip,
                                       note=f"pip on PATH (Python {ver})" if ver else "pip on PATH"))
         return pip_rows or [Cache("pip", "pip cache", False, None, 0, None)]
@@ -556,6 +569,7 @@ def find(ctx: Context, *, runner: Runner | None = None, which: Callable[[str], s
         pip_tool, nuget_tool, gradle_tool, docker_tool, ollama_tool, hf_tool]
     with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
         out = [c for rows in pool.map(lambda job: job(), jobs) for c in rows]
+    early_pool.shutdown()
     _save(ctx, out)
     return out
 

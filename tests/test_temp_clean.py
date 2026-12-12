@@ -408,3 +408,31 @@ def test_held_probe_is_read_only_and_sees_open_files(tmp_path):
     with open(f, "rb"):
         assert inuse.held(str(f)) is True          # Python opens without share-delete
     assert f.read_bytes() == b"abc"
+
+
+def test_fixed_folders_are_looked_up_once_per_cleanup_not_per_item(ctx, conn, monkeypatch):
+    from linis.core import cleanup, config
+
+    temp = temp_clean.user_temp(ctx)
+    for i in range(40):
+        f = temp / f"old{i}.tmp"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"x")
+    monkeypatch.setattr(temp_clean, "_ftime", lambda st: st.st_mtime - 90 * 86400)
+    plan = temp_clean.plan(ctx, conn, days=7)
+    calls, real = [], config.canonical
+
+    def counting(path):
+        calls.append(str(path))
+        return real(path)
+
+    monkeypatch.setattr(config, "canonical", counting)          # used by cleanup._hard_refusal
+    monkeypatch.setattr(temp_clean, "canonical", counting)
+    ids = [it.id for it in plan.items]
+    res = temp_clean.execute(ctx, conn, plan, ids, "permanent")
+    assert len(ids) >= 40 and len(res.deleted) == len(ids)
+    # two lookups per item (the item itself), plus the fixed folders once; before it was about 40 per item
+    assert len(calls) <= 2 * len(ids) + 40, len(calls)
+    # and a cached lookup never changes the answer
+    for bad in (ctx.home, ctx.appdata, temp.parent):
+        assert cleanup._hard_refusal(ctx, bad, {}) == cleanup._hard_refusal(ctx, bad) is not None

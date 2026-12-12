@@ -2839,7 +2839,7 @@
             h('div', { class: 'meta', title: dateText(b.started_at) }, `${plural(b.items || 0, 'item')} · moved ${ago(b.started_at)}`)),
           h('div', { class: 'toolbar' }, h('span', { class: 'size', text: size(b.bytes) }),
             h('button', { class: 'btn danger small', type: 'button', onclick: () => purgeBatch(b), 'aria-label': `Delete ${b.label || 'batch'} permanently` }, 'Delete permanently…'))))]
-        : h('div', { class: 'empty', text: flt ? `Nothing from ${flt} is waiting in the Recycle Bin.` : 'Nothing from Linis is in the Recycle Bin.' }));
+        : h('div', { class: 'empty', text: flt ? `Nothing from ${flt} is waiting in the Recycle Bin.` : 'No uninstall leftovers or other named batches are in the Recycle Bin. Files moved on the Clean page are listed in its History.' }));
   }
 
   async function purgeBatch(b) {

@@ -11,12 +11,14 @@ It finds what you can safely remove, explains **why**, and lets you decide. See 
 - **Recycle Bin first, with Undo.** `linis undo` restores the last cleanup. Cleaning files never deletes permanently, and refuses a file that wouldn't fit in the bin. The only permanent deletes are ones you type `delete` for (app leftovers too big for the bin, emptying Linis's own items from the bin), and old temporary files, which you confirm with a button that shows the size and says it can't be undone.
 - **Re-checked at the last second.** A file that changed after the scan, a file now inside a project, or a duplicate whose kept copy is gone or different is dropped from the batch.
 - **Everything related to programming is protected, anywhere.** Source and config files (`.py`, `.js`, `.html`, `.json`, `.sql`, `.ipynb` ...) and the setup files of developer tools (Python, Node, Git, JDK, VS Code, JetBrains IDEs, databases, Docker ...) can't be marked, moved or deleted. Parts of saved web pages are the exception.
-- **Never touched:** Windows, Program Files, AppData (except old Temp files and developer caches, below, when you choose), dotfolders (`.ssh`, `.git` …), secrets (`.env`, keys, password vaults) and cloud-only OneDrive files.
-- **Local only.** Nothing is uploaded.
+- **Never touched:** Windows, Program Files and AppData (except old Temp files, developer caches and an app you remove, below, when you choose), dotfolders (`.ssh`, `.git` …), secrets (`.env`, keys, password vaults) and cloud-only OneDrive files.
+- **Local only.** Nothing is uploaded. See [PRIVACY.md](PRIVACY.md).
+
+Released under the [MIT License](LICENSE).
 
 ## Install (Windows app)
 
-Download `Linis-Setup-1.0.0.exe` from the GitHub release (or build it yourself, below) and run it.
+Download `Linis-Setup-<version>.exe` from the [latest release](https://github.com/lyle-leif/Linis/releases/latest) (or build it yourself, below) and run it.
 - Installs for **you only**, in `%LOCALAPPDATA%\Programs\Linis`, with **no admin prompt**.
 - Adds Linis to the Start menu, plus an optional desktop icon.
 - Optionally puts the `linis` command on your PATH. Open a **new** terminal afterwards.
@@ -37,7 +39,7 @@ winget install JRSoftware.InnoSetup
 powershell -ExecutionPolicy Bypass -File packaging\build.ps1
 ```
 
-The build gives `dist\Linis\` (`Linis.exe` for the window, `linis-cli.exe` for the terminal; the installer adds `bin\linis.cmd` to PATH) and `dist\Linis-Setup-1.0.0.exe`.
+The build gives `dist\Linis\` (`Linis.exe` for the window, `linis-cli.exe` for the terminal; the installer adds `bin\linis.cmd` to PATH) and `dist\Linis-Setup-<version>.exe`.
 
 ## Setup (from source)
 
@@ -54,7 +56,7 @@ python -m venv .venv
 linis gui
 ```
 
-A window with six pages: **Overview**, **Storage**, **Apps**, **Clean**, **Recycle Bin** and **Assistant**.
+A window with seven pages: **Overview**, **Storage**, **Apps**, **Clean**, **Screenshots**, **Recycle Bin** and **Assistant**.
 It uses the same safe core as the commands, with the same rules:
 - every action asks you first;
 - removing an app runs the app's own uninstaller, and its leftovers go to the Recycle Bin;

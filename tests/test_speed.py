@@ -72,6 +72,26 @@ def test_caches_are_asked_side_by_side_and_saved(ctx):
     assert saved == found and time.time() - when < 60
 
 
+def test_remembered_cache_folder_is_only_used_if_the_tool_still_names_it(ctx, tmp_path):
+    make(tmp_path, "old/a.bin", 100)
+    make(tmp_path, "new/b.bin", 300)
+    where = [str(tmp_path / "old")]
+
+    def npm(argv, timeout):
+        return 0, where[0]
+
+    def npm_row():
+        rows = dev_caches.find(ctx, runner=npm, which=lambda n: n if n == "npm" else None)
+        return next(c for c in rows if c.tool == "npm")
+
+    assert npm_row().size == 100
+    make(tmp_path, "old/more.bin", 1)
+    assert npm_row().size == 101            # measured again, not the saved number
+    where[0] = str(tmp_path / "new")
+    row = npm_row()
+    assert (row.path, row.size) == (where[0], 300)
+
+
 def test_page_shows_saved_sizes_at_once_and_says_when_stale(ctx, monkeypatch):
     dev_caches.find(ctx, runner=lambda a, t: (1, ""), which=lambda n: None)
     monkeypatch.setattr(dev_caches, "find", lambda *a, **k: pytest.fail("measured while showing saved sizes"))

@@ -354,7 +354,7 @@ def test_cli_list_and_empty_requires_typed_delete(ctx, conn, work, cli):
     out = runner.invoke(cli, ["empty", "--linis-only", "--batch", str(res.batch_id)], input="delete\n")
     assert out.exit_code == 0, out.output
     assert "permanently deleted" in out.output and not in_bin(a)
-    assert "Nothing Linis put" in runner.invoke(cli, []).output
+    assert "linis history" in runner.invoke(cli, []).output
 
 
 def test_cli_empty_without_linis_only_refuses(ctx, conn, work, cli):

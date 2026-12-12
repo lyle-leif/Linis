@@ -145,6 +145,7 @@ def test_clean_only_the_given_ids(api, temp):
     assert p["done"] and not p["error"], p
     out = p["result"]
     assert out["deleted"] == 2 and out["recycled"] == 0 and not out["skipped"] and out["message"]
+    assert api.history()["batches"][0]["purged"] == 2   # shown in the History table's Deleted column
     assert not (temp / "VSTelem").exists() and not (temp / "old.tmp").exists()
     assert (temp / "1opimmzi" / "vs_setup" / "a.dll").exists() and (temp / "pytest-of-you").exists()
     assert (temp / "fresh" / "new.bin").exists()

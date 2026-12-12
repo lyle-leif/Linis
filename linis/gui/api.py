@@ -667,7 +667,8 @@ class Api:
             for b in cleanup.history(self.conn):
                 out.append({"id": b["id"], "label": b.get("label"), "started_at": b.get("started_at"),
                             "status": b.get("status"), "recycled": b.get("recycled", 0), "in_bin": b.get("in_bin", 0),
-                            "restored": b.get("restored", 0), "purged": b.get("purged", 0),
+                            "restored": b.get("restored", 0), # emptied from the bin later + deleted outright (temp files)
+                            "purged": b.get("purged", 0) + b.get("deleted_permanently", 0),
                             "total_bytes": b.get("total_bytes") or 0})
             return {"batches": out}
         return self._read(go)

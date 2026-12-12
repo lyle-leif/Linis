@@ -178,8 +178,10 @@ CASES: list[tuple[str, list[str], list[Check]]] = [
     ("act: ambiguous", ["delete orbit"], [no_pending(), contains("orbit player", "orbit studio")]),
     ("act: tagalog", ["burahin mo clipforge"], [pending("remove_app", "clipforge")]),
     ("act: clear cache", ["clear clipforge cache"], [pending("clear_cache", "clipforge")]),
+    # a programming tool: offered only behind typing its exact name (see actions._dev_tool_remove)
     ("act: protected", ["delete python"],
-     [no_pending("remove_app"), contains_any("protect", "programming")]),
+     [lambda r: None if r.last.pending_action is None or r.last.pending_action.needs_typed_name
+      else "offered without the typed name", contains("programming", "exact name")]),
     ("act: can't + why", ["move my photos to D:", "why"],
      [no_pending(turn=0), turn_contains(0, "can't"), no_pending(), non_empty]),
     # --- screenshots (answered by code; the analyzer itself is never run here) ---
@@ -235,6 +237,8 @@ def _add_fake_apps(ctx, home: Path) -> None:
                       ("Programs/Python/py-uninstall.exe", 20_000)]:
         put(rel, size)
     (home / ".sandbox_installed_apps.json").write_text(json.dumps(FAKE_APPS, indent=1))
+    # a hibernation file, so "turn off hibernation" has something to turn off
+    (home / ".sandbox_system.json").write_text(json.dumps({"hibernate": "full", "hiberfil": 10_000_000_000}))
     try:
         apps.cache_path(ctx).unlink()
     except OSError:

@@ -54,7 +54,8 @@ def bin_list(typer_ctx: typer.Context) -> None:
     conn = db.open_db(_ctx())
     batches = cleanup.kept_in_bin(conn)
     if not batches:
-        console.print("[muted]Nothing Linis put in the Recycle Bin is still there.[/]")
+        console.print("[muted]No uninstall leftovers or other named batches from Linis are in the Recycle Bin.[/]")
+        console.print("[muted]Files moved by[/] linis clean [muted]are listed by[/] linis history")
         return
     console.print(_table(batches, "[title]Still in the Recycle Bin (put there by Linis)[/]"))
     console.print("[muted]Restore one:[/] linis undo <batch>   "

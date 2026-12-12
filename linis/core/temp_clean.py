@@ -525,19 +525,27 @@ def _free(ctx: Context, path: str) -> int:
         return 0
 
 
-def refuse(ctx: Context, path: str, root: str, cutoff: float | None) -> tuple[str | None, _Node | None]:
+def refuse(ctx: Context, path: str, root: str, cutoff: float | None,
+           known: dict | None = None) -> tuple[str | None, _Node | None]:
     """Re-check one item right before deleting it. (reason, walked tree)."""
     if not os.path.lexists(path):
         return "no longer exists", None
     if _is_link(path):
         return "is a link/junction — never followed or removed", None
-    real, r = canonical(path), canonical(root)
+    known = {} if known is None else known      # real locations of the fixed folders, see _hard_refusal
+
+    def fixed(folder) -> Path:
+        if str(folder) not in known:
+            known[str(folder)] = canonical(folder)
+        return known[str(folder)]
+
+    real, r = canonical(path), fixed(root)
     if not is_within(real, r) or real == r:
         return "is not inside its Temp folder any more", None
     if _inside_any(path, _protected(ctx)) or _contains_any(path, _protected(ctx)):
         return "is Linis's own data", None
-    if is_within(r, canonical(user_temp(ctx))) or r == canonical(user_temp(ctx)):
-        why = cleanup._hard_refusal(ctx, real)
+    if is_within(r, fixed(user_temp(ctx))):
+        why = cleanup._hard_refusal(ctx, real, known)
         if why is not None:
             return why, None
     node = _walk(path, cancel=None, tick=None, keep=False)    # totals only: a big folder stays small in memory
@@ -649,8 +657,9 @@ def execute(ctx: Context, conn, plan_: TempPlan, ids: list[int], destination: st
 
     # Windows\Temp items go to the admin helper (they are refused by _hard_refusal here).
     win_root = canonical(windows_temp(ctx))
-    win_items = [it for it in picked if canonical(it.root) == win_root]
-    mine = [it for it in picked if canonical(it.root) != win_root]
+    in_win = {root: canonical(root) == win_root for root in {it.root for it in picked}}   # once per root, not per item
+    win_items = [it for it in picked if in_win[it.root]]
+    mine = [it for it in picked if not in_win[it.root]]
 
     free_before = _free(ctx, str(user_temp(ctx)))
     started = time.time()
@@ -672,6 +681,7 @@ def execute(ctx: Context, conn, plan_: TempPlan, ids: list[int], destination: st
 
     # ---- check everything first (recycle mode needs the real sizes to decide about overflow)
     ready: list[tuple[TempItem, _Node]] = []
+    known: dict = {}
     for k, it in enumerate(mine):
         if cancel is not None and cancel():
             res.cancelled = True
@@ -682,7 +692,7 @@ def execute(ctx: Context, conn, plan_: TempPlan, ids: list[int], destination: st
         if _inside_any(it.path, never):
             skip(it, "is in your Never touch list")
             continue
-        why, node = refuse(ctx, it.path, it.root, cut)
+        why, node = refuse(ctx, it.path, it.root, cut, known)
         if why is None:
             w = inuse.by_process(it.path)
             if w is not None:

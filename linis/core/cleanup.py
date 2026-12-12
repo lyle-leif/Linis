@@ -611,28 +611,37 @@ def _tree_size(path: str) -> int:
     return total
 
 
-def _hard_refusal(ctx: Context, path: Path) -> str | None:
+def _hard_refusal(ctx: Context, path: Path, known: dict | None = None) -> str | None:
     """Last-line guard for paths handed to recycle_paths: never a drive, the home folder,
     a whole system/AppData folder, anything inside Windows or the bin, or a project."""
     from .config import canonical, is_within
 
+    def fixed(folder) -> Path:
+        # Finding a folder's real location is slow, and these are the same for every item. A cleanup
+        # of thousands passes one ``known`` for the whole run; ``path`` itself is always looked up.
+        if known is None:
+            return canonical(folder)
+        if str(folder) not in known:
+            known[str(folder)] = canonical(folder)
+        return known[str(folder)]
+
     p = canonical(path)
-    if p == canonical(p.anchor):
+    if p == fixed(p.anchor):
         return "is a whole drive — refused"
     broad = [ctx.home, ctx.appdata, ctx.appdata / "Local", ctx.appdata / "Roaming", ctx.appdata / "LocalLow",
              *ctx.folders.values()]
     if not ctx.sandbox:
-        home = canonical(Path.home())
+        home = fixed(Path.home())
         broad += [home, home / "AppData", home / "AppData" / "Local", home / "AppData" / "Roaming",
                   home / "AppData" / "LocalLow"]
     for d in [*broad, *safety.system_dirs(ctx)]:
-        d = canonical(d)
+        d = fixed(d)
         if p == d or is_within(d, p):
             return f"is (or contains) a whole system or personal folder ({d}) — refused"
     drive = p.drive + "\\"
     for inside in (Path(os.environ.get("SystemRoot", drive + "Windows")), Path(drive + "$Recycle.Bin"),
                    Path(drive + "System Volume Information"), Path(drive + "Recovery")):
-        if is_within(p, canonical(inside)):
+        if is_within(p, fixed(inside)):
             return f"is inside {inside} — refused"
     if safety.find_repo(p) or (p.is_dir() and safety.contains_repo(p)):
         return "is or contains a protected project (git repo) — refused"
