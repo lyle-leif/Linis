@@ -189,6 +189,25 @@ In the desktop app it's the top of the **Clean** page: pick the age and destinat
 - `C:\Windows\Temp` only if you turn it on (Windows asks for admin). Weekly auto-clean is off by default; when on, it is one Task Scheduler task (`\Linis\Temp clean`) using your saved settings, and turning it off removes it.
 - Caches are cleared only by the tool's own command, shown before you say yes. Docker's images and volumes only if you tick them. Docker Desktop's disk file doesn't shrink by itself: use Docker Desktop > Troubleshoot > Clean / Purge data.
 
+## Big hidden files (v1.2)
+
+Some of the biggest files on C: are Windows' own: the hibernation file (about 10 GB here), WSL and Docker disk images that grow but never shrink, and old update components. Linis never deletes them; it runs **Windows' own command** for each after your yes, with the normal admin prompt.
+
+```powershell
+linis system                         # read-only: sizes, what each is, what you can do
+linis system hibernate off           # or reduced (keeps Fast Startup) / on (the undo)
+linis system compact ubuntu --trim   # compact a WSL disk (WSL/Docker must be stopped)
+linis system compact docker-data     # clear Docker in `linis caches` first
+linis system update-cleanup          # DISM /StartComponentCleanup (never /ResetBase)
+linis system restore-points          # measure only
+```
+
+- Each confirm shows the exact command, what you give up and how to undo it. Turning hibernation off also turns off Fast Startup, and if your battery runs out during sleep, unsaved work is lost.
+- Compacting and DISM can't be stopped once started: Linis keeps the laptop awake, never kills them on a timeout, and refuses to start on battery below 30%. Don't start Docker or WSL until it finishes.
+- The page file is explained but never changed.
+
+In the app it's the **Big hidden files** card on the Clean page.
+
 ## Optional: AI summaries (local)
 
 With [Ollama](https://ollama.com) running, `linis explain <id>` asks a local model (default `qwen2.5:3b`) what a file is for, and `linis review --ai` adds that note to every file in the review list.

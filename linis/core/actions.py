@@ -16,6 +16,7 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+import subprocess
 from dataclasses import dataclass, field
 
 from . import apps, intents, storage, summarize
@@ -27,6 +28,8 @@ class Pending:
     kind: str            # "remove_app" | "clear_cache" | "force_remove" | "open" | "scan" | "quick" | "clean" | "undo"
     #                      | "empty_leftovers" | "screens_analyze" | "screens_browse" (target = folder to browse)
     #                      | "temp_clean" | "cache_clear" (see ``options``)
+    #                      | "system_action" (options = {"key": "hibernation"|"vhdx:<id>"|…, "action": <hidden_files
+    #                        action id>, "options": {"trim": bool, "sparse": bool}})
     app: str | None = None       # exact installed app name (remove_app, clear_cache, force_remove, empty_leftovers)
     target: str | None = None    # for "open": a URI (ms-settings:storagesense, ms-settings:appsfeatures) or folder path
     summary: str = ""            # one line repeated before acting, e.g. "Removing CapCut…"
@@ -926,6 +929,312 @@ def temp_caches_route(ctx: Context, conn: sqlite3.Connection, text: str) -> Acti
 
 
 # --------------------------------------------------------------------------- #
+# Big hidden files (hidden_files.py / system_helper.py, PRD S26).
+# Always a Pending "system_action" that the terminal confirms (y/N + Windows' admin prompt);
+# the reply states the action and the exact command. Linis never deletes these files itself.
+# --------------------------------------------------------------------------- #
+_SYS_CLI = {"hibernate_off": "linis system hibernate off", "hibernate_reduced": "linis system hibernate reduced",
+            "hibernate_on": "linis system hibernate on", "wsl_shutdown": "linis system wsl-shutdown",
+            "component_cleanup": "linis system update-cleanup",
+            "open_storage_settings": "linis system update-downloads",
+            "open_system_protection": "linis system restore-points --open",
+            "reserved_off": "linis system reserved off", "reserved_on": "linis system reserved on",
+            "measure_restore_points": "linis system restore-points",
+            "clear_delivery_opt": "linis system delivery-cache"}
+
+
+def system_cli_command(key: str, action: str, options: dict | None = None) -> str:
+    """The ``linis system …`` command for a row's action (display only)."""
+    if action == "compact_vhdx":
+        o = options or {}
+        return (f"linis system compact {key.split(':', 1)[-1]}" + (" --trim" if o.get("trim") else "")
+                + (" --sparse" if o.get("sparse") else ""))
+    return _SYS_CLI.get(action, f"linis system ({action})")
+
+
+_SYS_HIB = re.compile(r"\b(hibernat\w*|hiberfil(?:\.sys)?|fast startup)\b")
+_SYS_PAGE = re.compile(r"\b(page ?file(?:\.sys)?|paging file|swap ?file)\b")
+_SYS_VHDX = re.compile(r"(?:\b|_)(vhdx|virtual (?:hard )?disks?|disk images?)\b")
+_SYS_DISK = re.compile(r"\b(disks?|drives?|vhdx|images? file|virtual disks?)\b")
+_SYS_WSL = re.compile(r"\b(wsl2?|linux|ubuntu|debian|kali|opensuse|fedora|arch|alpine)\b")
+_SYS_DOCKER = re.compile(r"\bdocker\b")
+_SYS_UPD_DL = re.compile(r"\b(update downloads?|downloaded updates?|softwaredistribution|update download folder)\b")
+_SYS_UPD = re.compile(r"\b(windows ?update|update files?|update cache|winsxs|component store|old updates?|"
+                      r"old windows components?)\b")
+_SYS_RESERVED = re.compile(r"\breserved (?:storage|space)\b")
+_SYS_DELIVERY = re.compile(r"\bdelivery optimi[sz]ation\b|\bdo cache\b")
+_SYS_RESTORE = re.compile(r"\b(restore points?|shadow ?(?:copies|storage)|system protection)\b")
+
+_SYS_DELETE = re.compile(r"(?<![\w-])(delete|remove|erase|trash|wipe|get rid of|i-?delete|burahin|bura|tanggalin|"
+                         r"alisin)(?![\w])")
+_SYS_OFF = re.compile(r"\b(turn(?:ed)? (?:it )?off|switch (?:it )?off|disable|deactivate|stop using|patayin|i-?off|"
+                      r"off)\b")
+_SYS_ON = re.compile(r"\b(turn (?:\w+ )?(?:back )?on|switch (?:\w+ )?(?:back )?on|enable|re-?enable|activate|"
+                     r"buhayin|i-?on|ibalik)\b")
+_SYS_SMALLER = re.compile(r"\b(smaller|shrink|reduce[d]?|liitan|paliitin|maliit)\b")
+_SYS_COMPACT = re.compile(r"\b(compact\w*|shrink|reclaim|smaller|reduce|liitan|paliitin|i-?compact)\b")
+_SYS_CLEAN = re.compile(r"\b(clean(?: ?up)?|clear|free(?: up)?|empty|purge|linisin|lilinisin|paki-?linis(?:in)?|"
+                        r"delete|remove|i-?delete|burahin|tanggalin|alisin)\b")
+_SYS_SHUTDOWN = re.compile(r"\b(shut ?down|shutdown|stop|close|turn off|patayin|i-?shutdown)\b")
+_SYS_MEASURE = re.compile(r"\b(how (?:big|much|large)|size|measure|gaano kalaki|ilan|space)\b")
+_SYS_TRIM = re.compile(r"\b(trim|fstrim)\b")
+_SYS_SPARSE = re.compile(r"\b(sparse|auto-?shrink)\b")
+
+
+def _sys_negated(low: str, m: re.Match) -> bool:
+    before = [w.strip(",.!?") for w in low[:m.start()].split()][-3:]
+    return any(w in _NEGATIONS or w.startswith("'di") for w in before)
+
+
+def _sys_possible(row) -> str:
+    parts = []
+    for a in row.actions:
+        if a.blocked:
+            parts.append(f"{a.label.lower()} — not now: {a.blocked}")
+        elif a.id == "compact_vhdx" and row.in_use:
+            parts.append(f"{a.label.lower()} — not now: {row.in_use}")
+        else:
+            parts.append(f"{a.label.lower()} ({system_cli_command(row.key, a.id)})")
+    return "; ".join(parts) or "nothing right now"
+
+
+def _sys_feedback(name: str, text: str, reason: str, offer: Pending | None = None) -> ActionResult:
+    return ActionResult(name, text, offer=offer, reason=reason)
+
+
+def _sys_plan(ctx: Context, rows, key: str, action: str, options: dict | None = None,
+              intro: str | None = None) -> ActionResult:
+    """A system_action Pending when the action is valid now, else feedback with the reason (S19)."""
+    from . import hidden_files as hf
+
+    options = {k: True for k, v in (options or {}).items() if v}
+    row = hf.by_key(rows, key)
+    if row is None:
+        return _sys_feedback("system_not_found", "I didn't find that on this laptop, so there's nothing to change. "
+                                                 "Say \"linis system\" in a terminal to see the big hidden files "
+                                                 "Linis found.", "Linis only acts on what it finds itself.")
+    act = row.action(action)
+    if act is None:
+        lead = (row.note + " ") if row.note else ""
+        return _sys_feedback("system_not_now", f"{lead}So I can't do that now. What I can do with {row.name}: "
+                                               f"{_sys_possible(row)}. Nothing changed.",
+                             f"Linis only offers what is possible in the current state ({row.note or row.name}).")
+    dropped = [k for k in options if k not in act.options]
+    for k in dropped:
+        options.pop(k)
+    try:
+        hf.validate(rows, key, action, options)
+    except ValueError as e:
+        return _sys_feedback("system_not_now", f"I can't {act.label.lower()} right now: {e}. What I can do with "
+                                               f"{row.name}: {_sys_possible(row)}. Nothing changed.",
+                             f"{row.name}: {e}.")
+    env = hf.default_env(ctx)
+    pf = hf.preflight(env, action)
+    if pf["block"]:
+        return _sys_feedback("system_battery", f"{pf['block']} Then ask me again. Nothing changed.",
+                             "Admin actions can't be stopped once started, so Linis blocks them on low battery.")
+    if action == "compact_vhdx":
+        v = hf.vhdx_for(env, key)
+        cmds = [subprocess.list2cmdline(c) for c in hf.compact_commands(v, options)] if v else [act.command]
+    elif action in hf.OPENERS:
+        cmds = [f"open {hf.OPENERS[action]}"]
+    else:
+        cmds = [c.strip() for c in act.command.split(" ; ") if c.strip()]
+    cmd_text = " then ".join(f"`{c}`" for c in cmds)
+    label = act.label[0].lower() + act.label[1:]
+    size = f" ({_size(row.size)})" if row.size else ""
+    text = (intro + " " if intro else "") + f"I'll {label} — {row.name}{size}. Windows' own command: {cmd_text}."
+    if act.frees_estimate:
+        text += f" Frees about {_size(act.frees_estimate)}."
+    if action == "wsl_shutdown":
+        text += " Running Linux programs (and Docker) will stop."
+    elif action not in hf.OPENERS:
+        text += f" Trade-off: {row.tradeoff}"
+    if dropped:
+        text += f" ({', '.join(dropped)} isn't available for this disk, so I left it out.)"
+    if act.undo:
+        text += f" Undo: {act.undo}."
+    text = text.replace("..", ".")
+    if act.admin:
+        text += f" I'll show you the details and ask first; Windows shows its admin prompt. {hf.NO_STOP}"
+    else:
+        text += " I'll ask first."
+    if pf["warning"]:
+        text += " " + pf["warning"]
+    text += f" (Same as: {system_cli_command(key, action, options)})"
+    pend = Pending("system_action", summary=f"{act.label} (you'll see the command and confirm first)…",
+                   options={"key": key, "action": action, "options": options})
+    return ActionResult("system_action", text, pending=pend,
+                        reason=f"{row.what} Linis never deletes it itself; it uses Windows' own command, shows it to "
+                               "you and asks first.")
+
+
+def _sys_pick_disk(rows, low: str, docker: bool):
+    """(row, feedback) for a disk named in the message."""
+    disks = [r for r in rows if r.key.startswith("vhdx:")]
+    if not disks:
+        return None, _sys_feedback("system_not_found", "I didn't find a WSL or Docker disk image on this laptop, so "
+                                                       "there's nothing to compact. Nothing changed.",
+                                   "Linis only compacts disk images it finds itself (WSL distros, Docker Desktop).")
+    ids = ", ".join(r.key[5:] for r in disks)
+    if docker:
+        mine = [r for r in disks if r.key.startswith("vhdx:docker")]
+        pick = next((r for r in mine if r.key == "vhdx:docker-data"), mine[0] if mine else None)
+        if pick is None:
+            return None, _sys_feedback("system_not_found", f"I didn't find Docker Desktop's disk image on this laptop. "
+                                                           f"Disks Linis found: {ids}. Nothing changed.",
+                                       "Linis only compacts disk images it finds itself.")
+        return pick, None
+    named = [r for r in disks if not r.key.startswith("vhdx:docker")
+             and (r.key[5:] in low or r.key[5:].replace("-", " ") in low)]
+    if len(named) == 1:
+        return named[0], None
+    wsl = [r for r in disks if not r.key.startswith("vhdx:docker")]
+    if len(wsl) == 1:
+        return wsl[0], None
+    if not wsl:
+        return None, _sys_feedback("system_not_found", f"I didn't find a WSL disk image on this laptop. Disks Linis "
+                                                       f"found: {ids}. Nothing changed.",
+                                   "Linis only compacts disk images it finds itself.")
+    return None, _sys_feedback("system_pick_disk", f"Which disk? Linis found: {ids}. Say e.g. \"compact "
+                                                   f"{wsl[0].key[5:]} disk\".",
+                               "I only act on the one disk you name, so I never compact the wrong one.")
+
+
+def system_route(ctx: Context, conn: sqlite3.Connection, text: str) -> ActionResult | None:
+    """"turn off hibernation", "shrink docker disk", "compact wsl", "clean windows update files",
+    "delete pagefile" (feedback)… None = not about big hidden files."""
+    low = _norm_text(text)
+    hib, page = _SYS_HIB.search(low), _SYS_PAGE.search(low)
+    vhdx, docker = _SYS_VHDX.search(low), _SYS_DOCKER.search(low)
+    wsl = _SYS_WSL.search(low)
+    disk_word = _SYS_DISK.search(low)
+    upd_dl, upd = _SYS_UPD_DL.search(low), _SYS_UPD.search(low)
+    reserved, delivery, restore = _SYS_RESERVED.search(low), _SYS_DELIVERY.search(low), _SYS_RESTORE.search(low)
+    if not any((hib, page, vhdx, wsl, upd_dl, upd, reserved, delivery, restore)) and not (docker and disk_word):
+        return None
+    delete = _SYS_DELETE.search(low)
+    if delete and _sys_negated(low, delete):
+        return None
+
+    from . import hidden_files as hf
+
+    def rows():
+        return hf.find(ctx)
+
+    # ---- "delete pagefile / hiberfil.sys / the vhdx": never; explain the safe way
+    if page and (delete or _SYS_OFF.search(low)):
+        return _sys_feedback(
+            "cant_pagefile", "I can't delete or turn off the page file (pagefile.sys): Windows uses it as extra "
+                             "memory when RAM is full, and apps can crash without it. Linis never changes it. What I "
+                             "can do instead: shrink other big hidden files — e.g. \"turn off hibernation\" "
+                             "(powercfg /h off) or \"compact wsl\". Nothing changed.",
+            "The page file is part of Windows' memory; deleting it can crash apps or Windows.")
+    if hib and delete:
+        rs = rows()
+        res = _sys_plan(ctx, rs, "hibernation", "hibernate_off")
+        offer = res.pending
+        text = ("I won't delete hiberfil.sys myself — Windows owns it and would just make it again, and deleting it "
+                "by hand can break Hibernate and Fast Startup. The safe way is Windows' own command `powercfg /h "
+                "off`, which removes the file for you.")
+        if offer is not None:
+            text += " Say 'yes' and I'll show you the details and ask first (linis system hibernate off)."
+        else:
+            text += " " + res.text
+        return _sys_feedback("cant_delete_hiberfil", text, "Linis never deletes Windows' hibernation file; "
+                                                           "turning hibernation off removes it safely.", offer)
+    if (vhdx or (disk_word and (docker or wsl))) and delete:
+        rs = rows()
+        pick, fb = _sys_pick_disk(rs, low, bool(docker))
+        offer = None
+        text = ("I won't delete a WSL/Docker disk image (.vhdx): it holds all of the Linux or Docker files, and "
+                "deleting it loses them. The safe way is compacting it, which only gives back unused space.")
+        if pick is not None:
+            res = _sys_plan(ctx, rs, pick.key, "compact_vhdx")
+            offer = res.pending
+            text += (f" Say 'yes' and I'll show you the command and ask first ({system_cli_command(pick.key, 'compact_vhdx')})."
+                     if offer is not None else " " + res.text)
+        elif fb is not None:
+            text += " " + fb.text
+        return _sys_feedback("cant_delete_vhdx", text, "A disk image is a whole Linux/Docker drive; Linis never "
+                                                       "deletes it, only compacts it with diskpart.", offer)
+
+    # ---- hibernation
+    if hib:
+        if _SYS_SMALLER.search(low):
+            return _sys_plan(ctx, rows(), "hibernation", "hibernate_reduced")
+        on, off = _SYS_ON.search(low), _SYS_OFF.search(low)
+        if on and not off:
+            if _sys_negated(low, on):
+                return None
+            return _sys_plan(ctx, rows(), "hibernation", "hibernate_on")
+        if off and not on:
+            if _sys_negated(low, off):
+                return None
+            return _sys_plan(ctx, rows(), "hibernation", "hibernate_off")
+        return None
+
+    # ---- restore points (measure / open System Protection)
+    if restore:
+        if delete or _SYS_CLEAN.search(low):
+            rs = rows()
+            res = _sys_plan(ctx, rs, "restore_points", "open_system_protection")
+            return _sys_feedback("cant_restore_points",
+                                 "I don't delete restore points myself — they let you roll Windows back. You can "
+                                 "change how much space they use in Windows' System Protection. Say 'yes' and I'll "
+                                 "open it (linis system restore-points --open), or ask \"how big are my restore "
+                                 "points?\".", "Restore points are Windows' safety net; Linis only measures them.",
+                                 res.pending)
+        if _SYS_MEASURE.search(low):
+            return _sys_plan(ctx, rows(), "restore_points", "measure_restore_points")
+        if re.search(r"\b(open|show)\b", low):
+            return _sys_plan(ctx, rows(), "restore_points", "open_system_protection")
+        return None
+
+    # ---- reserved storage
+    if reserved:
+        on, off = _SYS_ON.search(low), _SYS_OFF.search(low)
+        if on and not off:
+            return _sys_plan(ctx, rows(), "reserved_storage", "reserved_on")
+        if off or (delete or _SYS_CLEAN.search(low)):
+            return _sys_plan(ctx, rows(), "reserved_storage", "reserved_off")
+        return None
+
+    # ---- Delivery Optimization
+    if delivery:
+        if _SYS_CLEAN.search(low):
+            return _sys_plan(ctx, rows(), "delivery_opt", "clear_delivery_opt")
+        return None
+
+    # ---- WSL shutdown
+    sd = _SYS_SHUTDOWN.search(low)
+    if wsl and sd and not _SYS_COMPACT.search(low) and not _sys_negated(low, sd):
+        rs = rows()
+        row = next((r for r in rs if r.action("wsl_shutdown")), None)
+        if row is None:
+            return _sys_feedback("system_not_now", "WSL isn't using any disk Linis found right now, so there's nothing "
+                                                   "to shut down. Nothing changed.",
+                                 "Linis offers wsl --shutdown only when WSL is holding a disk it could compact.")
+        return _sys_plan(ctx, rs, row.key, "wsl_shutdown")
+
+    # ---- compact a disk image
+    if (vhdx or wsl or (docker and disk_word)) and _SYS_COMPACT.search(low):
+        rs = rows()
+        pick, fb = _sys_pick_disk(rs, low, bool(docker))
+        if pick is None:
+            return fb
+        return _sys_plan(ctx, rs, pick.key, "compact_vhdx",
+                         {"trim": bool(_SYS_TRIM.search(low)), "sparse": bool(_SYS_SPARSE.search(low))})
+
+    # ---- Windows Update
+    if upd_dl and _SYS_CLEAN.search(low):
+        return _sys_plan(ctx, rows(), "update_downloads", "open_storage_settings")
+    if upd and _SYS_CLEAN.search(low):
+        return _sys_plan(ctx, rows(), "component_store", "component_cleanup")
+    return None
+
+
+# --------------------------------------------------------------------------- #
 # The router
 # --------------------------------------------------------------------------- #
 def route(ctx: Context, conn: sqlite3.Connection, text: str, memory: intents.Memory | None = None
@@ -945,6 +1254,9 @@ def route(ctx: Context, conn: sqlite3.Connection, text: str, memory: intents.Mem
     shots = screenshots_route(ctx, conn, text, p, memory)
     if shots is not None:
         return shots
+    big = system_route(ctx, conn, text)          # before temp/caches: "delete docker data vhdx" is never a prune
+    if big is not None:
+        return big
     dev = temp_caches_route(ctx, conn, text)
     if dev is not None:
         return dev

@@ -698,3 +698,32 @@ select:disabled { opacity: .5; cursor: not-allowed; }
 @media (max-width: 1100px) {
   .cache-row { grid-template-columns: minmax(0, 1fr) 80px 130px; }
 }
+
+/* Big hidden files (Clean page, below Temporary files & caches) */
+.hid-list { list-style: none; margin: 8px 0 0; padding: 0; }
+.hid-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) 120px 230px; gap: 14px; align-items: start;
+  padding: 12px 4px; border-top: 1px solid var(--border);
+}
+.hid-row:first-child { border-top: 0; }
+.hid-row.inuse .cache-main > *:not(.hid-inuse) { opacity: .55; }
+.hid-row.busy { background: var(--raised); border-radius: 8px; }
+.hid-size { display: grid; justify-items: end; gap: 2px; text-align: right; }
+.hid-acts { display: grid; gap: 8px; justify-items: end; }
+.hid-act { display: grid; gap: 3px; justify-items: end; text-align: right; }
+.hid-why { color: #ffd58a; max-width: 230px; }
+.hid-inuse { color: var(--muted); font-style: italic; }
+.hid-progress { margin-top: 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); display: grid; gap: 6px; }
+.hid-cmd { display: block; padding: 4px 8px; font-size: 12px; word-break: break-all; }
+.hid-result { margin-top: 12px; }
+.hid-result .row { align-items: flex-start; }
+.hid-output summary { cursor: pointer; margin-top: 6px; font-size: 12.5px; color: inherit; opacity: .85; }
+.hid-output pre {
+  margin: 6px 0 0; max-height: 220px; overflow: auto; padding: 8px 10px; border-radius: 8px;
+  background: rgba(0,0,0,.45); color: var(--text); font-family: var(--mono); font-size: 12px; white-space: pre-wrap; word-break: break-all;
+}
+.hid-confirm p { margin: 8px 0; }
+.hid-opts { display: grid; gap: 6px; margin: 10px 0 4px; }
+@media (max-width: 1100px) {
+  .hid-row { grid-template-columns: minmax(0, 1fr) 100px 190px; }
+}

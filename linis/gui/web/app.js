@@ -373,6 +373,8 @@
       sel: new Set(), restSel: true, sort: 'size', scan: null, clean: null, autoConfirm: false,
       caches: null, cachesLoading: false, cacheSel: {}, cacheOpts: {}, cacheOpen: {}, cacheJob: null,
     },
+    // Big hidden files (Clean page, below Temporary files & caches). Keys and action ids only.
+    hidden: { data: null, loading: false, loaded: false, job: null, last: null },
     chatBusy: false,
   };
 
@@ -569,6 +571,7 @@
   function extraCleanLines(o) {
     const t = o.temp || {};
     const c = o.caches;
+    const h0 = o.hidden;
     const known = !!t.from;
     return h('div', { class: 'extra-lines' },
       h('button', { class: 'link-btn extra-line', type: 'button', onclick: () => go('clean', { section: 'temp' }) },
@@ -576,7 +579,9 @@
           ? [h('b', { text: `+ ${t.from === 'storage' ? '~' : ''}${size(t.old_bytes)}` }), ' old temp files']
           : [h('b', { text: '+ old temp files' }), h('span', { class: 'muted', text: ' · scan to see' })]),
       c && c.total ? h('button', { class: 'link-btn extra-line', type: 'button', onclick: () => go('clean', { section: 'caches' }) },
-        h('b', { text: `+ ${size(c.total)}` }), ' in developer caches') : null);
+        h('b', { text: `+ ${size(c.total)}` }), ' in developer caches') : null,
+      h0 && h0.total ? h('button', { class: 'link-btn extra-line', type: 'button', onclick: () => go('clean', { section: 'hidden' }) },
+        h('b', { text: `+ ${size(h0.total)}` }), ' in big hidden files') : null);
   }
 
   // Setup check (optional AI parts) + Start with Windows. Loaded after the page so Ollama checks never slow it.
@@ -676,6 +681,9 @@
     if (state.page === 'storage') renderReport(r);
   }
 
+  /** Storage rows about the hibernation / page file, WSL or Docker disks link to the Big hidden files card. */
+  const HIDDEN_HINT = /hiberfil|pagefile|\.vhdx|\bwsl\b|docker disk|docker\\wsl|big hidden files/i;
+
   function renderReport(r) {
     const root = $('#page-storage');
     const refreshBtn = h('button', { class: 'btn', type: 'button', onclick: () => loadStorage({ refresh: true, report: true }) }, h('span', { html: ICON.refresh, style: { display: 'inline-flex' } }), 'Measure again');
@@ -695,7 +703,9 @@
               h('td', { class: 'wrap muted' }, row.hint || '',
                 /\\AppData\\Local\\Temp\\?$/i.test(row.path || '')
                   ? h('div', { style: { marginTop: '6px' } }, h('button', { class: 'btn small', type: 'button', onclick: (e) => { e.stopPropagation(); go('clean', { section: 'temp' }); } }, 'Clean old temp files'))
-                  : null));
+                  : HIDDEN_HINT.test(`${row.hint || ''} ${row.path || ''}`)
+                    ? h('div', { style: { marginTop: '6px' } }, h('button', { class: 'btn small', type: 'button', onclick: (e) => { e.stopPropagation(); go('clean', { section: 'hidden' }); } }, 'Big hidden files'))
+                    : null));
             tr.addEventListener('click', () => openFolder(row.path));
             return tr;
           }))))
@@ -1421,7 +1431,8 @@
     state.clean.history = hist && !hist.error ? (hist.batches || []) : [];
     if (state.page === 'clean') {
       renderClean();
-      if (params.section) revealTemp(params.section);
+      if (params.section === 'hidden') revealHidden();
+      else if (params.section) revealTemp(params.section);
     }
     refreshBadges();
   }
@@ -1474,6 +1485,7 @@
       pageHead('h-clean', 'Clean', 'Tick what should go. Cleaning moves files to the Recycle Bin, and Undo puts them back.',
         h('button', { class: 'btn', type: 'button', 'data-scan-btn': '', onclick: runScan }, 'Scan now')),
       tempSection(),
+      hiddenSection(),
       h('h2', { class: 'tc-files-h', text: 'Your files' }),
       h('div', { class: 'card', style: { marginBottom: '16px' } },
         h('div', { class: 'row', style: { flexWrap: 'wrap' } },
@@ -2251,6 +2263,197 @@
     cacheClearFlow(tool);
   }
 
+  // ================================================================== BIG HIDDEN FILES
+  /* Hibernation file, WSL/Docker disk images, Windows Update leftovers… The page sends an item
+   * key, an action id and option names, never a path (S20). Python checks everything again and
+   * runs Windows' own fixed commands (admin prompt for most). Nothing here can be stopped. */
+  const HIDDEN_STILL = 'Still running — this can take a while. It can\'t be stopped.';
+  let hiddenBox = null, hrTimer = null, hrBusy = false;
+
+  function hiddenSection() {
+    if (!hiddenBox) hiddenBox = h('section', { class: 'tc-section hid-section', id: 'hidden-files', 'aria-labelledby': 'h-hid' });
+    const H = state.hidden;
+    if (!H.loaded) { H.loaded = true; loadHidden(false); resumeHidden(); }
+    renderHidden();
+    return hiddenBox;
+  }
+
+  async function resumeHidden() {
+    const p = await callRaw('hidden_progress');
+    if (p && !p.error && p.running && !hrTimer) { state.hidden.job = p; renderHidden(); watchHidden(); }
+  }
+
+  async function loadHidden(refresh) {
+    const H = state.hidden;
+    if (H.loading) return;
+    H.loading = true;
+    renderHidden();
+    const r = await call('hidden_list', !!refresh);
+    H.loading = false;
+    if (r) H.data = r;
+    renderHidden();
+  }
+
+  function revealHidden() {
+    setTimeout(() => {
+      const el = hiddenBox && document.contains(hiddenBox) ? hiddenBox : null;
+      if (el) el.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    }, 30);
+  }
+
+  function renderHidden() {
+    if (!hiddenBox) return;
+    const H = state.hidden;
+    const D = H.data;
+    const job = H.job && H.job.running ? H.job : null;
+    const pf = (D && D.preflight) || {};
+    clear(hiddenBox,
+      h('div', { class: 'tc-head' },
+        h('h2', { id: 'h-hid', text: 'Big hidden files' }),
+        h('span', { class: 'muted small', text: 'Files Windows keeps for itself. Linis only uses Windows\' own commands, after your yes.' })),
+      h('div', { class: 'card tc-card', id: 'hidden-card' },
+        h('div', { class: 'row' },
+          h('div', { class: 'muted small' }, D && D.total ? [h('b', { class: 'num', style: { color: 'var(--text)' }, text: size(D.total) }), ' Linis can help with (the page file is only explained)'] : ''),
+          h('div', { class: 'toolbar' },
+            h('button', { class: 'btn ghost small', type: 'button', disabled: H.loading || !!job, onclick: () => loadHidden(true) }, 'Measure again'))),
+        pf.block ? h('div', { class: 'note red', style: { marginTop: '10px' }, role: 'alert' }, h('strong', { text: 'On battery. ' }), pf.block)
+          : pf.warning ? h('div', { class: 'note amber', style: { marginTop: '10px' } }, pf.warning) : null,
+        h('div', { id: 'hidden-progress', 'aria-live': 'polite' }, hiddenProgressKids()),
+        H.last ? hiddenResultBox(H.last) : null,
+        !D ? (H.loading ? spinnerLine('Looking at Windows\' big hidden files…') : h('div', { class: 'note', style: { marginTop: '10px' }, text: 'Couldn\'t read the big hidden files.' }))
+          : h('ul', { class: 'hid-list' }, (D.items || []).map(r => hiddenRow(r, job, pf)))));
+  }
+
+  function hiddenProgressKids() {
+    const j = state.hidden.job;
+    if (!j || !j.running) return [];
+    return h('div', { class: 'hid-progress', role: 'status' },
+      h('div', { class: 'row' },
+        h('span', { class: 'cache-busy' }, h('span', { class: 'spinner', 'aria-hidden': 'true' }),
+          h('b', { text: j.label || 'Working' }), h('span', { class: 'muted', text: j.phase ? ` · ${j.phase}` : '' })),
+        h('span', { class: 'num muted', text: duration(j.elapsed || 0) })),
+      j.command ? h('code', { class: 'hid-cmd', text: j.command }) : null,
+      h('div', { class: 'muted small', text: j.still_running ? HIDDEN_STILL : (j.action === 'compact_vhdx' ? 'Don\'t start Docker/WSL until this finishes.' : 'Linis keeps checking until Windows is done.') }));
+  }
+
+  function updateHiddenProgress() {
+    const el = hiddenBox && $('#hidden-progress', hiddenBox);
+    if (el) clear(el, hiddenProgressKids());
+  }
+
+  function hiddenResultBox(r) {
+    const freed = r.freed ? ` Freed ${size(r.freed)}.` : '';
+    const msg = r.message || (r.ok ? 'Done.' : 'It didn\'t work.');
+    const free = r.free_after && !/C: now/.test(msg) ? ` C: now ${size(r.free_after)} free.` : '';
+    return h('div', { class: `note ${r.ok ? 'green' : r.skipped ? '' : 'amber'} hid-result`, role: 'status' },
+      h('div', { class: 'row' },
+        h('div', { text: msg + (r.freed && !/Freed/.test(msg) ? freed : '') + free }),
+        h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Dismiss', html: ICON.close, onclick: () => { state.hidden.last = null; renderHidden(); } })),
+      r.output_tail ? h('details', { class: 'hid-output' }, h('summary', { text: 'Show output' }), h('pre', { text: r.output_tail })) : null);
+  }
+
+  function hiddenRow(r, job, pf) {
+    const mine = !!(job && job.key === r.key);
+    const acts = r.actions || [];
+    const buttons = acts.map(a => {
+      const blockedBy = a.blocked || (a.id === 'compact_vhdx' && r.in_use) || (a.admin && pf.block) || null;
+      return h('div', { class: 'hid-act' },
+        h('button', { class: 'btn small', type: 'button', disabled: !!job || !!blockedBy, title: blockedBy || null,
+          'data-hidden-action': `${r.key}|${a.id}`, onclick: () => hiddenFlow(r.key, a.id) }, a.label + (a.admin || a.id === 'wsl_shutdown' ? '…' : '')),
+        a.blocked ? h('span', { class: 'muted small hid-why', text: a.blocked }) : null);
+    });
+    return h('li', { class: 'hid-row' + (r.in_use ? ' inuse' : '') + (mine ? ' busy' : '') },
+      h('div', { class: 'cache-main' },
+        h('div', {}, h('b', { text: r.name }), r.note ? h('span', { class: 'muted small', text: '  ' + r.note }) : null),
+        h('div', { class: 'small', text: r.what }),
+        r.tradeoff ? h('div', { class: 'muted small', text: r.tradeoff }) : null,
+        r.in_use ? h('div', { class: 'hid-inuse small' }, h('span', { text: 'In use: ' }), r.in_use) : null,
+        r.path ? h('div', { class: 'path', text: r.path }) : null),
+      h('div', { class: 'hid-size' },
+        r.size === null || r.size === undefined
+          ? [h('span', { class: 'num cache-size', text: '?' }), h('span', { class: 'muted small', text: 'unknown without admin' })]
+          : h('span', { class: 'num cache-size', text: size(r.size) })),
+      h('div', { class: 'hid-acts' }, mine ? h('span', { class: 'cache-busy' }, h('span', { class: 'spinner', 'aria-hidden': 'true' }), 'Running…')
+        : acts.length ? buttons : h('span', { class: 'muted small', text: r.key === 'pagefile' ? 'Explained only' : '—' })));
+  }
+
+  async function hiddenFlow(key, actionId, preset) {
+    const H = state.hidden;
+    if (!H.data) await loadHidden(false);
+    const row = ((H.data && H.data.items) || []).find(x => x.key === key);
+    const a = row && (row.actions || []).find(x => x.id === actionId);
+    if (!row || !a) { toast(row ? `That isn't possible for ${row.name} right now.` : 'Linis didn\'t find that item.', 'warn'); return; }
+    if (H.job && H.job.running) { toast('Another Windows change is still running. Wait for it to finish.', 'warn'); return; }
+    if (a.blocked) { toast(a.blocked, 'warn'); return; }
+    const pf = (H.data && H.data.preflight) || {};
+    const opts = {};
+    const optBoxes = Object.entries(a.options || {}).map(([k, label]) => {
+      opts[k] = !!(preset && preset[k]);
+      return h('label', { class: 'cache-opt' }, h('input', { type: 'checkbox', checked: opts[k], onchange: e => { opts[k] = e.target.checked; } }), h('span', { text: label }));
+    });
+    const opener = !a.admin && a.id !== 'wsl_shutdown';
+    const extra = h('div', { class: 'hid-confirm' },
+      h('div', { class: 'sub-h', style: { marginTop: 0 }, text: opener ? 'Linis opens' : 'Linis runs' }),
+      h('div', { class: 'cmd-list' }, h('code', { text: a.command })),
+      optBoxes.length ? h('div', { class: 'hid-opts' }, optBoxes) : null,
+      a.id === 'wsl_shutdown' ? h('p', { text: 'Running Linux programs stop (Docker Desktop too).' }) : null,
+      !opener && row.tradeoff && a.id !== 'wsl_shutdown' ? h('p', {}, h('b', { text: 'What you give up: ' }), row.tradeoff) : null,
+      a.undo ? h('p', {}, h('b', { text: 'Undo: ' }), a.undo) : null,
+      a.admin ? h('p', { text: a.frees_estimate ? `Frees about ${size(a.frees_estimate)}.` : 'Linis shows the real space freed afterwards.' }) : null,
+      a.needs_free ? h('p', { text: `Needs about ${size(a.needs_free)} free on ${driveName()}.` }) : null,
+      a.id === 'compact_vhdx' && !/Don't start Docker\/WSL/.test(row.tradeoff || '') ? h('p', { text: 'Don\'t start Docker/WSL until this finishes.' }) : null,
+      a.admin && pf.warning ? h('div', { class: 'note amber', text: pf.warning }) : null,
+      a.admin ? h('div', { class: 'note red' }, h('strong', { text: 'Can\'t be stopped once started. ' }), 'Windows will ask for admin permission.') : null);
+    const ok = await confirmDialog({ title: `${a.label} — ${row.name}`, ok: a.label, danger: !!a.admin, extra });
+    if (!ok) return;
+    const chosen = {};
+    for (const [k, v] of Object.entries(opts)) if (v) chosen[k] = true;
+    const r = await call('hidden_run', key, actionId, chosen);
+    if (!r) { loadHidden(true); return; }
+    H.job = { running: true, key, action: actionId, label: a.label, command: r.command, phase: a.admin ? 'waiting for Windows\' admin prompt' : 'starting', elapsed: 0 };
+    H.last = null;
+    renderHidden();
+    watchHidden();
+  }
+
+  function watchHidden() {
+    if (!hrTimer) hrTimer = setInterval(pollHidden, 700);
+    pollHidden();
+  }
+
+  async function pollHidden() {
+    if (hrBusy) return;
+    hrBusy = true;
+    const p = await callRaw('hidden_progress');
+    hrBusy = false;
+    if (!p || p.error) return;
+    const H = state.hidden;
+    if (p.running) { H.job = p; updateHiddenProgress(); return; }
+    clearInterval(hrTimer);
+    hrTimer = null;
+    H.job = null;
+    if (p.error) toast(String(p.error), 'error', 9000);
+    const r = p.result;
+    if (r) {
+      H.last = r;
+      const msg = r.message || (r.ok ? 'Done.' : 'It didn\'t work.');
+      const extra = (r.freed && !/Freed/.test(msg) ? ` Freed ${size(r.freed)}.` : '') + (r.free_after && !/C: now/.test(msg) ? ` C: now ${size(r.free_after)} free.` : '');
+      toast(msg + extra, r.ok ? 'ok' : r.skipped ? 'info' : 'warn', 9000);
+    }
+    state.overview = null;
+    refreshBadges();
+    await loadHidden(true);
+  }
+
+  /** From the assistant: open the confirm for one item/action, with its options pre-ticked. */
+  async function pendingSystemAction(o) {
+    go('clean', { section: 'hidden' });
+    if (!state.hidden.data) await loadHidden(false);
+    revealHidden();
+    if (!o.key || !o.action) return;
+    hiddenFlow(String(o.key), String(o.action), o.options || {});
+  }
+
   // ================================================================== SCREENSHOTS
   /* Linis only suggests here. Receipts, school, IDs and anything personal are never
    * suggested (Python decides). Ticking uses mark/unmark like the Clean page; cleaning
@@ -2737,7 +2940,7 @@
     remove_app: 'Open removal wizard…', clear_cache: 'Clear cache…', force_remove: 'Review force remove…', open: 'Open…', scan: 'Scan…', quick: 'Tick proven files…',
     clean: 'Review and clean…', undo: 'Undo…', empty_leftovers: 'Go to Recycle Bin',
     screens_analyze: 'Analyze screenshots…', screens_browse: 'Show suggested screenshots',
-    temp_clean: 'Review old temp files…', cache_clear: 'Review cache clear…',
+    temp_clean: 'Review old temp files…', cache_clear: 'Review cache clear…', system_action: 'Review this change…',
   };
 
   function actionCard(pa) {
@@ -2807,6 +3010,9 @@
       }
       case 'cache_clear':
         pendingCacheClear(pa.options || {});
+        break;
+      case 'system_action':
+        pendingSystemAction(pa.options || {});
         break;
       default:
         toast(`Linis doesn't know how to do “${pa.kind}” from here.`, 'warn');

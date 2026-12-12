@@ -4,6 +4,7 @@
     --tray                   the tray icon that watches Downloads (Start with Windows; off by default)
     --force-helper <job>     Force remove's admin helper (started through the Windows admin prompt)
     --temp-helper <job>      deletes picked old files in C:\\Windows\\Temp (admin prompt; S24)
+    --system-helper <job>    big hidden files: runs Windows' own commands (admin prompt; S26)
     --auto-clean             the weekly temp clean (Task Scheduler; only if the user turned it on)
     --sandbox <folder>       run against a fake home folder
 """
@@ -92,6 +93,11 @@ def main(argv: list[str] | None = None) -> int:
         from linis.core import temp_helper
 
         return temp_helper.main([job])
+    job = _take(argv, "--system-helper")
+    if job is not None:
+        from linis.core import system_helper
+
+        return system_helper.main([job])
 
     from linis.core.config import make_context
 

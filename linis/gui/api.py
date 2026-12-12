@@ -39,6 +39,7 @@ TEMP_SOURCES = 12
 TEMP_IN_USE = 20
 ASK_TIMEOUT = 600         # seconds a job waits for the user's yes/no (then: no)
 CACHES_TTL = 60           # seconds caches_list keeps its answer
+HIDDEN_TTL = 30           # seconds hidden_list keeps its answer
 
 
 class GuiError(Exception):
@@ -103,7 +104,8 @@ class Api:
     def __init__(self, ctx: Context, *, opener: Callable[[str], None] | None = None,
                  uninstall_kwargs: dict | None = None, force_kwargs: dict | None = None,
                  screens_kwargs: dict | None = None, setup_kwargs: dict | None = None,
-                 startup_reg=None, temp_kwargs: dict | None = None, caches_kwargs: dict | None = None) -> None:
+                 startup_reg=None, temp_kwargs: dict | None = None, caches_kwargs: dict | None = None,
+                 hidden_kwargs: dict | None = None) -> None:
         self._setup_kwargs = dict(setup_kwargs or {})
         self._startup_reg = startup_reg
         self._ctx = ctx
@@ -139,6 +141,13 @@ class Api:
         self._cc_thread: threading.Thread | None = None
         self._cc = self._cc_blank()
         self._cc_ask = _Ask()
+        # Big hidden files: find() is cached for 30 s; one action at a time on its own thread.
+        self._hidden_kwargs = dict(hidden_kwargs or {})  # tests: env= fake machine, runner= / elevate= / opener=
+        self._hl_lock = threading.Lock()                 # one find() at a time
+        self._hl_cache: tuple | None = None          # (when, rows: list[Hidden])
+        self._hr_lock = threading.Lock()
+        self._hr_thread: threading.Thread | None = None
+        self._hr = self._hr_blank()
 
     # ------------------------------------------------------------------ plumbing
     def _run(self, fn: Callable[[], Any]) -> dict:
@@ -216,7 +225,8 @@ class Api:
                     "suggestions": by, "ticked": {"count": t[0], "bytes": t[1]},
                     "bin": {"linis_bytes": sum(b.get("bytes", 0) for b in kept), "batches": len(kept)},
                     "top_apps": top_apps, "top_folders": folders, "screens": self._screens_counts(conn),
-                    "temp": self._temp_summary(), "caches": self._caches_summary()}
+                    "temp": self._temp_summary(), "caches": self._caches_summary(),
+                    "hidden": self._hidden_summary()}
         return self._run(go)
 
     def _temp_summary(self) -> dict:
@@ -1388,3 +1398,150 @@ class Api:
         if not self._cc_ask.answer(_yes(yes)):
             return {"error": "Linis isn't waiting for an answer any more."}
         return {"ok": True}
+
+    # ------------------------------------------------------------------ big hidden files (PRD S26)
+    # The page sends an item key, an action id and option names, never a path (S20). Every
+    # change is one of Windows' own fixed commands, run by system_helper (admin prompt for most).
+    @staticmethod
+    def _hf():
+        from linis.core import hidden_files
+
+        return hidden_files
+
+    @staticmethod
+    def _sh():
+        from linis.core import system_helper
+
+        return system_helper
+
+    def _hidden_env(self):
+        env = self._hidden_kwargs.get("env")
+        return env if env is not None else self._hf().default_env(self._ctx)
+
+    def _hidden(self, refresh: bool = False) -> tuple[list, float]:
+        with self._hl_lock:
+            cached = self._hl_cache
+            if cached is not None and not refresh and time.time() - cached[0] < HIDDEN_TTL:
+                return cached[1], cached[0]
+            rows = self._hf().find(self._ctx, self._hidden_env())
+            self._hl_cache = (time.time(), rows)
+            return rows, self._hl_cache[0]
+
+    def _hidden_summary(self) -> dict | None:
+        """Overview line: from the 30 s cache or a quick find(). Never fails (None on error)."""
+        try:
+            rows, when = self._hidden()
+            return {"total": int(self._hf().total_known(rows)), "items": len(rows), "when": when}
+        except Exception:  # noqa: BLE001 - the Overview must never fail because of this line
+            return None
+
+    def _hidden_running(self) -> bool:
+        with self._hr_lock:
+            return bool(self._hr["running"])
+
+    def hidden_list(self, refresh=False) -> dict:
+        def go():
+            hf = self._hf()
+            rows, when = self._hidden(_yes(refresh))
+            return {"items": [self._json_safe(r.to_dict()) for r in rows], "total": int(hf.total_known(rows)),
+                    "preflight": hf.preflight(self._hidden_env(), "component_cleanup"),
+                    "running": self._hidden_running(), "measured_at": when}
+        return self._guard(go)
+
+    def _hidden_check(self, key, action, options) -> tuple[str, str, dict, Any, Any, str]:
+        """Validate BEFORE anything runs. Returns (key, action, options, row, action obj, command)."""
+        hf = self._hf()
+        if not isinstance(key, str) or not isinstance(action, str) or action not in hf.ACTIONS:
+            raise GuiError("Linis doesn't know that action. Nothing was changed.")
+        if options is None:
+            opts: dict = {}
+        elif isinstance(options, dict) and all(isinstance(k, str) for k in options):
+            opts = {k: True for k, v in options.items() if _yes(v) or v == 1}
+        else:
+            raise GuiError("Unknown options. Nothing was changed.")
+        env = self._hidden_env()
+        rows, _ = self._hidden(refresh=True)              # always the current state (in use, battery)
+        try:
+            row, act = hf.validate(rows, key, action, opts)
+        except ValueError as e:
+            raise GuiError(f"{e} Nothing was changed.") from None
+        pf = hf.preflight(env, action)
+        if pf["block"]:
+            raise GuiError(f"{pf['block']} Nothing was changed.")
+        command = act.command
+        if action == "compact_vhdx":
+            v = hf.vhdx_for(env, key)
+            if v is not None:
+                command = " ; ".join(self._cmdline(c) for c in hf.compact_commands(v, opts))
+        return key, action, opts, row, act, command
+
+    @staticmethod
+    def _hr_blank() -> dict:
+        return {"running": False, "key": None, "action": None, "label": None, "command": None, "phase": None,
+                "still_running": False, "elapsed": 0.0, "started_at": None, "done": False, "result": None,
+                "error": None}
+
+    def _hr_set(self, **kw) -> None:
+        with self._hr_lock:
+            self._hr.update(kw)
+
+    def hidden_run(self, key, action, options=None) -> dict:
+        def go():
+            k, a, opts, row, act, command = self._hidden_check(key, action, options)
+            with self._hr_lock:
+                if self._hr["running"]:
+                    raise GuiError("Another Windows change is still running. Wait for it to finish.")
+                self._hr = self._hr_blank()
+                self._hr.update(running=True, key=k, action=a, label=act.label, command=command,
+                                started_at=time.time(),
+                                phase="waiting for Windows' admin prompt" if act.admin else "starting")
+                th = threading.Thread(target=self._hidden_job, args=(k, a, opts), name="linis-hidden", daemon=True)
+                self._hr_thread = th
+            th.start()
+            audit.log(self._ctx, "gui_system_action", key=k, op=a, options=sorted(opts))
+            return {"started": True, "command": command, "key": k, "action": a}
+        return self._guard(go)
+
+    def _hidden_job(self, key: str, action: str, opts: dict) -> None:
+        sh = self._sh()
+        conn = None
+        try:
+            conn = db.open_db(self._ctx)
+
+            def on_progress(p: dict) -> None:
+                if isinstance(p, dict):
+                    self._hr_set(phase=str(p.get("phase") or "working"),
+                                 still_running=bool(p.get("still_running")))
+
+            kw = {k: v for k, v in _accepts(sh.run, self._hidden_kwargs).items()
+                  if k not in ("env", "conn", "on_progress")}
+            res = sh.run(self._ctx, key, action, opts or None, env=self._hidden_env(), on_progress=on_progress,
+                         conn=conn, **kw)
+            out = {"ok": bool(res.get("ok")), "message": str(res.get("message") or ""),
+                   "size_before": res.get("size_before"), "size_after": res.get("size_after"),
+                   "freed": int(res.get("freed") or 0), "free_after": res.get("free_after"),
+                   "output_tail": str(res.get("output_tail") or "")[-2000:], "skipped": bool(res.get("skipped"))}
+            self._hr_set(running=False, done=True, phase="done", result=out)
+        except ValueError as e:                       # refused on the second check (blocked, in use, battery)
+            self._hr_set(running=False, done=True, phase="done", error=f"{e} Nothing was changed.")
+        except Exception as e:  # noqa: BLE001
+            audit.log(self._ctx, "gui_error", where="hidden", error=type(e).__name__,
+                      detail=traceback.format_exc()[-800:])
+            self._hr_set(running=False, done=True, phase="done", error=f"It stopped ({type(e).__name__}).")
+        finally:
+            with self._hl_lock:
+                self._hl_cache = None                  # sizes / states changed: find again next time
+            if conn is not None:
+                conn.close()
+
+    def hidden_progress(self) -> dict:
+        """Never times out (fix 3): while the helper works it keeps saying still_running."""
+        with self._hr_lock:
+            out = {k: self._hr[k] for k in ("running", "key", "action", "label", "command", "phase",
+                                            "still_running", "done", "error", "started_at")}
+            out["result"] = dict(self._hr["result"]) if self._hr["result"] else None
+        started = out["started_at"]
+        out["elapsed"] = round(time.time() - started, 1) if started and out["running"] else 0.0
+        if out["running"] and out["elapsed"] > self._sh().STILL_RUNNING_AFTER:
+            out["still_running"] = True
+        return out

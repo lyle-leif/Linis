@@ -32,6 +32,8 @@ Sizes are bytes (int). Times are unix seconds (float) or null.
 `temp` is `temp_clean.summary`: `{"old_bytes", "total_bytes", "days", "when", "from": "plan"|"storage"|null}`
 (cheap, never fails; `from: null` means "scan to see"). `caches` is `{"total", "tools", "when"}` only when
 `caches_list` already ran in this window, else `null` (the Overview never runs the tools).
+`hidden` is `{"total", "items", "when"}` from the 30 s `hidden_list` cache or a quick `hidden_files.find`
+(`total` = `hidden_files.total_known`: what Linis can act on, never the page file); `null` if that fails.
 
 ### Setup and Start with Windows (v1.0)
 - `setup_check()` returns `{"ok": bool, "items": [{"key", "name", "ok", "detail", "fix", "optional"}]}`.
@@ -134,6 +136,9 @@ The UI acts on `pending_action`, and every action asks first:
   until the user presses the red button.
 - `cache_clear` (`options: {"tools", "models", "docker_all"}`) scrolls to the caches card and opens the Clear
   confirm for `tools[0]`, with `models` ticked and, if `docker_all`, the Docker options ticked.
+- `system_action` (`options: {"key", "action", "options"}`) scrolls to the Big hidden files card and opens the
+  confirm for that item and action, with `options` (e.g. `{"trim": true}`) pre-ticked. Nothing runs until the
+  user presses the button (and, for admin actions, says yes to Windows' admin prompt).
 
 ## Temporary files & caches (v1.1, PRD S24/S25)
 The top of the Clean page. **The page never sends a path** (S20): temp items are ids from the current
@@ -207,3 +212,31 @@ own SQLite connection; the page polls `*_progress` every ~500 ms. Only a real `t
   "message", "bytes_freed", "partial", "output"}}`. `overflow` (bytes) is set when Hugging Face model
   folders don't fit in the Recycle Bin; answer with `caches_overflow_answer(yes)` (no answer = no).
 - `caches_overflow_answer(yes)` → `{"ok": true}` or `{"error"}`.
+
+## Big hidden files (v1.2, PRD S26)
+The Clean page, below "Temporary files & caches". **The page never sends a path** (S20): only an item
+`key` (`hibernation`, `pagefile`, `vhdx:<id>`, `update_downloads`, `component_store`, `reserved_storage`,
+`restore_points`, `delivery_opt`), an action id from `hidden_files.ACTIONS` and option names. `path` in a row
+is for display only. Every change is one of Windows' own fixed commands, run by `system_helper` (through the
+admin prompt for `hidden_files.ADMIN_ACTIONS`); Linis never deletes these files itself.
+
+- `hidden_list(refresh=false)` → `{"items": [Hidden], "total", "preflight": {"ok", "warning", "block"},
+  "running", "measured_at"}`. A `Hidden` row is `{"key", "name", "path", "size" (null = unknown without
+  admin), "what", "tradeoff", "in_use" (reason or null), "note", "actions": [{"id", "label", "command"
+  (display), "frees_estimate" | null, "admin", "undo", "needs_free" | null, "stoppable", "options":
+  {"name": "label"}, "blocked" | null}]}`. Only the actions valid right now are listed; the page file has
+  none. `preflight` is the battery check for admin actions (warning on battery, block below 30%). Runs
+  `hidden_files.find` in the calling thread (fast); cached for 30 s, and dropped after every action.
+- `hidden_run(key, action, options=null)` → `{"started": true, "command", "key", "action"}` or `{"error"}`.
+  Checked BEFORE anything runs, against a fresh `find`: known action id, known key, the action valid for that
+  row now, option names from that action's `options` (true values only; anything else is refused), not
+  blocked (free space), the disk not in use, the battery not too low. One action at a time ("still
+  running" refusal). Runs `system_helper.run` on its own thread with its own database connection; openers
+  (`open_storage_settings`, `open_system_protection`) and `wsl_shutdown` finish at once without the admin
+  prompt.
+- `hidden_progress()` → `{"running", "key", "action", "label", "command", "phase", "still_running",
+  "elapsed", "started_at", "done", "error", "result": {"ok", "message", "size_before", "size_after",
+  "freed", "free_after", "output_tail", "skipped"} | null}`. Never times out: DISM and diskpart can't be
+  stopped, so after `system_helper.STILL_RUNNING_AFTER` seconds `still_running` is true and the page keeps
+  checking. `skipped` means the admin prompt was declined. `error` is a refusal found by the helper's own
+  second check (nothing was changed).

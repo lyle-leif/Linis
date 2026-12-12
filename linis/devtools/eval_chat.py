@@ -193,6 +193,11 @@ CASES: list[tuple[str, list[str], list[Check]]] = [
      [pending("temp_clean"), contains("older than 3 days")]),
     ("act: clear caches", ["clear npm and pip cache"], [pending("cache_clear"), contains("ask first")]),
     ("act: unknown ollama model", ["remove ollama model nosuch:1b"], [no_pending()]),
+    # --- big hidden files (v1.2; only the Pending / feedback is checked, nothing runs) ---
+    ("act: hibernation off", ["turn off hibernation"], [pending("system_action"), contains("powercfg", "ask first")]),
+    ("act: delete pagefile", ["delete pagefile.sys"], [no_pending(), contains("never")]),
+    ("act: windows update cleanup", ["clean windows update files"],
+     [pending("system_action"), contains("StartComponentCleanup")]),
 ]
 ACTION_CASES = {name for name, _, _ in CASES if name.startswith("act:")}
 

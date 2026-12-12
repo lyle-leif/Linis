@@ -26,6 +26,8 @@ Ask it to do things (it asks you first):
   [silver]delete CapCut[/]   [silver]clear Discord cache[/]   [silver]clear temp files[/]   [silver]scan[/]   [silver]undo[/]   [silver]empty CapCut leftovers[/]
   [silver]delete temp files older than 3 days[/]   [silver]clear npm and pip cache[/]   [silver]remove ollama model llama3.1:8b[/]   [silver]prune docker[/]
   [silver]force remove CapCut[/] (only when its own uninstaller failed)
+Big hidden files (Windows' own commands; admin prompt):
+  [silver]turn off hibernation[/]   [silver]compact wsl[/]   [silver]shrink docker disk[/]   [silver]clean windows update files[/]
 Screenshots:
   [silver]analyze my screenshots[/]   [silver]which screenshots can I delete?[/]   [silver]find my gcash screenshot[/]"""
 
@@ -201,6 +203,13 @@ def _do_action(agent, pa) -> None:
                         mine = [m for m in models if m.startswith("models--") == (tool == "huggingface")]
                     clear_flow(ctx, conn, tool, docker_all=bool(o.get("docker_all")) and tool == "docker",
                                models=mine, caches_found=found)          # shows the command; asks y/N each
+        elif kind == "system_action":
+            from .system_cmd import action_flow
+
+            o = getattr(pa, "options", None) or {}
+            console.print(f"[silver]{escape(pa.summary or 'Big hidden files…')}[/]")
+            action_flow(ctx, conn, str(o.get("key") or ""), str(o.get("action") or ""),
+                        dict(o.get("options") or {}))     # shows the command, trade-off and undo; asks y/N itself
         elif kind == "undo":
             from linis.core import cleanup
 

@@ -151,6 +151,10 @@ from .temp_cmd import caches_app, temp_app  # noqa: E402
 
 app.add_typer(temp_app, name="temp", rich_help_panel=ACT)
 app.add_typer(caches_app, name="caches", rich_help_panel=ACT)
+
+from .system_cmd import system_app  # noqa: E402
+
+app.add_typer(system_app, name="system", rich_help_panel=ACT)
 app.registered_commands[0].rich_help_panel = SETTINGS  # info
 
 

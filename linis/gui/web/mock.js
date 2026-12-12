@@ -400,6 +400,108 @@
       bytes_freed: freed, output: 'done' } };
   };
 
+  // ---------------------------------------------------------------- big hidden files (made up, like this laptop)
+  const BATTERY = 'If your battery runs out during sleep, unsaved work is lost.';
+  const NOSTOP = 'Can\'t be stopped once started.';
+  const act = (id, label, command, extra = {}) => ({ id, label, command, frees_estimate: null, admin: true, undo: '', needs_free: null, stoppable: false, options: {}, blocked: null, ...extra });
+  const opener = (id, label, command) => act(id, label, command, { admin: false, stoppable: true });
+  const dockerDisk = H + '\\AppData\\Local\\Docker\\wsl\\disk\\docker_data.vhdx';
+  const ubuntuDisk = H + '\\AppData\\Local\\Packages\\CanonicalGroupLimited.Ubuntu_79rhkp1fndgsc\\LocalState\\ext4.vhdx';
+  const dsDisk = H + '\\AppData\\Local\\Docker\\wsl\\main\\ext4.vhdx';
+  const diskpart = (p) => `diskpart /s "<script: select vdisk file=\\"${p}\\" / attach vdisk readonly / compact vdisk / detach vdisk>"`;
+  const vhdxRow = (id, name, path, sz, docker, opts) => ({
+    key: `vhdx:${id}`, name: `${name} disk`, path, size: sz,
+    what: 'A virtual disk that grows as Linux/Docker writes files and never shrinks by itself.',
+    tradeoff: `${NOSTOP} Don't start Docker/WSL until this finishes.`, in_use: null,
+    actions: [act('compact_vhdx', 'Compact the disk', diskpart(path), { undo: 'Nothing to undo: compacting only gives back unused space.', options: opts || {} })],
+    note: docker ? 'Clear Docker in Caches first (docker system prune) so there is space to give back.' : 'Delete what you don\'t need inside Linux first so there is space to give back.',
+  });
+  let hibState = 'full';
+  const hidden = {
+    hib: 9.5 * GB,
+    disks: { 'docker-data': 5.1 * GB, ubuntu: 1.6 * GB, 'docker-desktop': 96 * MB },
+    updates: 881.7 * MB,
+  };
+  const hiddenRows = () => {
+    const off = `Hibernate and Fast Startup are turned off, so starting the laptop takes a little longer. ${BATTERY}`;
+    const red = `Fast Startup stays; the Hibernate option goes away. ${BATTERY}`;
+    let hib;
+    if (hibState === 'full') hib = { size: hidden.hib, what: 'Windows\' hibernation file: what\'s in memory is saved here for Hibernate and Fast Startup.', tradeoff: `Off: ${off} Reduced: ${red}`,
+      actions: [act('hibernate_off', 'Turn off hibernation', 'powercfg /h off', { frees_estimate: hidden.hib, undo: 'linis system hibernate on' }),
+        act('hibernate_reduced', 'Make it smaller (reduced)', 'powercfg /h /type reduced', { frees_estimate: hidden.hib / 2, undo: 'linis system hibernate on' })] };
+    else if (hibState === 'reduced') hib = { size: hidden.hib, what: 'Windows\' hibernation file (reduced: Fast Startup only).', tradeoff: `Off: ${off}`,
+      actions: [act('hibernate_off', 'Turn off hibernation', 'powercfg /h off', { frees_estimate: hidden.hib, undo: 'linis system hibernate reduced' }),
+        act('hibernate_on', 'Turn full hibernation back on', 'powercfg /h /type full', { undo: 'linis system hibernate reduced', needs_free: 4.8 * GB })] };
+    else hib = { size: 0, what: 'Hibernation is off, so there is no hibernation file.', tradeoff: 'Turning it on uses space on C: again.',
+      actions: [act('hibernate_on', 'Turn hibernation back on', 'powercfg /h on ; powercfg /h /type full', { undo: 'linis system hibernate off', needs_free: 9.5 * GB, blocked: freeBytes < 9.5 * GB ? `needs ~9.5 GB free on C: (only ${(freeBytes / GB).toFixed(1)} GB free)` : null }),
+        act('hibernate_reduced', 'Turn on Fast Startup only (reduced)', 'powercfg /h on ; powercfg /h /type reduced', { undo: 'linis system hibernate off', needs_free: 4.8 * GB })] };
+    return [
+      { key: 'hibernation', name: 'Hibernation file', path: 'C:\\hiberfil.sys', in_use: null, note: `Hibernation is ${hibState}.`, ...hib },
+      { key: 'pagefile', name: 'Page file', path: 'C:\\pagefile.sys', size: 9.0 * GB, what: 'Windows uses it as extra memory when RAM is full.',
+        tradeoff: 'Linis never changes it: Windows needs it, and apps can crash without it.', in_use: null, actions: [], note: '' },
+      vhdxRow('docker-data', 'Docker Desktop data', dockerDisk, hidden.disks['docker-data'], true),
+      vhdxRow('ubuntu', 'Ubuntu', ubuntuDisk, hidden.disks.ubuntu, false, { trim: 'Trim first (fstrim inside Linux, then shut WSL down): usually frees more', sparse: 'Auto-shrink from now on (wsl --manage --set-sparse true)' }),
+      vhdxRow('docker-desktop', 'docker-desktop', dsDisk, hidden.disks['docker-desktop'], true),
+      { key: 'update_downloads', name: 'Windows Update downloads', path: 'C:\\Windows\\SoftwareDistribution\\Download', size: hidden.updates, what: 'Update files Windows already downloaded.',
+        tradeoff: 'Windows cleans these itself; its Temporary files page lets you do it now.', in_use: null, note: '',
+        actions: [opener('open_storage_settings', 'Open Windows\' Temporary files page', 'ms-settings:storagepolicies')] },
+      { key: 'component_store', name: 'Windows component store (WinSxS)', path: null, size: null, what: 'Older copies of Windows components kept after updates.',
+        tradeoff: `Old updates can't be uninstalled afterwards. Takes several minutes. ${NOSTOP}`, in_use: null, note: '',
+        actions: [act('component_cleanup', 'Clean up old components', 'dism.exe /Online /Cleanup-Image /StartComponentCleanup', { undo: 'Can\'t be undone (old updates can no longer be removed).' })] },
+      { key: 'reserved_storage', name: 'Reserved storage', path: null, size: null, what: 'Space Windows keeps aside so updates always have room (often about 7 GB).',
+        tradeoff: 'Off: updates may fail when C: is nearly full.', in_use: null, note: 'Linis checks the current state first (DISM /Get-ReservedStorageState).',
+        actions: [act('reserved_off', 'Turn reserved storage off', 'dism.exe /Online /Set-ReservedStorageState /State:Disabled', { undo: 'linis system reserved on' }),
+          act('reserved_on', 'Turn reserved storage on', 'dism.exe /Online /Set-ReservedStorageState /State:Enabled', { undo: 'linis system reserved off' })] },
+      { key: 'restore_points', name: 'Restore points', path: null, size: null, what: 'Snapshots Windows keeps so you can roll the system back.',
+        tradeoff: 'Linis only measures them; change them in System Protection.', in_use: null, note: '',
+        actions: [act('measure_restore_points', 'Measure (admin, read-only)', 'vssadmin list shadowstorage', { undo: 'Nothing changes.' }),
+          opener('open_system_protection', 'Open System Protection', 'SystemPropertiesProtection.exe')] },
+      { key: 'delivery_opt', name: 'Delivery Optimization cache', path: null, size: null, what: 'Update pieces Windows shares with other PCs.',
+        tradeoff: 'Windows downloads them again if it needs them.', in_use: null, note: '',
+        actions: [act('clear_delivery_opt', 'Clear it', 'powershell -NoProfile -Command Delete-DeliveryOptimizationCache -Force', { undo: 'Nothing to undo; Windows refills it as needed.' })] },
+    ];
+  };
+  const hiddenTotal = () => hiddenRows().filter(r => r.key !== 'pagefile' && r.key !== 'update_downloads' && r.actions.some(a => a.admin)).reduce((a, r) => a + (r.size || 0), 0);
+  const hrBlank = { running: false, key: null, action: null, label: null, command: null, phase: null, still_running: false, elapsed: 0, started_at: null, done: false, result: null, error: null };
+  let hrJob = null, hrLast = { ...hrBlank };
+  const hiddenTick = () => {
+    if (!hrJob || hrJob.finished) return;
+    const j = hrJob, el = (Date.now() - j.start) / 1000;
+    const quick = !ADMIN.has(j.action);
+    if (!quick && el < 5) {
+      hrLast = { ...hrLast, elapsed: Math.round(el * 10) / 10, still_running: el > 2.5,
+        phase: el < 1 ? 'waiting for Windows\' admin prompt' : j.action === 'compact_vhdx' ? (j.options.trim && el < 2 ? 'trimming inside Linux' : 'compacting (can\'t be stopped)') : j.action === 'component_cleanup' ? 'cleaning up Windows components (can\'t be stopped)' : j.action.startsWith('hibernate') ? 'powercfg' : 'working' };
+      return;
+    }
+    j.finished = true;
+    let freed = 0, before = null, after = null, msg = 'Done.', out = '';
+    if (j.action === 'hibernate_off') { before = hidden.hib; after = 0; freed = hidden.hib; hibState = 'off'; msg = 'Hibernation turned off.'; out = '> powercfg /h off\n'; }
+    else if (j.action === 'hibernate_reduced') { before = hibState === 'off' ? 0 : hidden.hib; hidden.hib = 4.8 * GB; after = hidden.hib; freed = Math.max(0, before - after); hibState = 'reduced'; msg = 'Hibernation file made smaller.'; out = '> powercfg /h /type reduced\n'; }
+    else if (j.action === 'hibernate_on') { before = hibState === 'off' ? 0 : hidden.hib; hidden.hib = 9.5 * GB; after = hidden.hib; hibState = 'full'; msg = 'Hibernation turned on.'; out = '> powercfg /h /type full\n'; }
+    else if (j.action === 'compact_vhdx') {
+      const id = j.key.slice(5);
+      before = hidden.disks[id];
+      const gain = id === 'docker-data' ? 2.3 * GB : id === 'ubuntu' ? (j.options.trim ? 0.7 * GB : 0.3 * GB) : 40 * MB;
+      after = before - gain; hidden.disks[id] = after; freed = gain;
+      msg = gain < 100 * MB ? `Compacted, but under 100 MB was freed (${Math.round(gain / MB)}.0 MB). Delete files inside Linux/Docker first, or use Trim first.`
+        : `Compacted: ${(before / GB).toFixed(1)} GB → ${(after / GB).toFixed(1)} GB. Freed ${(gain / GB).toFixed(1)} GB.`;
+      out = (j.options.trim ? '> wsl -d Ubuntu -u root fstrim -av\n/: 1.1 GiB (1181116416 bytes) trimmed on /dev/sdc\n\n> wsl --shutdown\n\n' : '') +
+        `> diskpart /s system-compact.diskpart.txt\nMicrosoft DiskPart version 10.0.26100.1\n\nDiskPart successfully selected the virtual disk file.\n  100 percent completed\nDiskPart successfully attached the virtual disk file.\n  100 percent completed\nDiskPart successfully compacted the virtual disk file.\nDiskPart successfully detached the virtual disk file.` +
+        (j.options.sparse ? '\n\n> wsl --manage Ubuntu --set-sparse true\nThe operation completed successfully.' : '');
+    } else if (j.action === 'component_cleanup') { freed = 1.2 * GB; msg = 'Windows components cleaned up.'; out = '> dism.exe /Online /Cleanup-Image /StartComponentCleanup\n\nDeployment Image Servicing and Management tool\nVersion: 10.0.26100.1\n\nImage Version: 10.0.26300.1\n\n[==========================100.0%==========================]\nThe operation completed successfully.'; }
+    else if (j.action === 'measure_restore_points') { msg = 'Measured — see the output below (Windows\' own wording).'; out = '> vssadmin list shadowstorage\nShadow Copy Storage association\n   For volume: (C:)\\\\?\\Volume{…}\\\n   Used Shadow Copy Storage space: 2.31 GB (0%)\n   Allocated Shadow Copy Storage space: 2.66 GB (0%)\n   Maximum Shadow Copy Storage space: 4.76 GB (1%)'; }
+    else if (j.action === 'clear_delivery_opt') { freed = 312 * MB; msg = 'Delivery Optimization cache cleared.'; out = '> powershell -NoProfile -NonInteractive -Command "Delete-DeliveryOptimizationCache -Force"\n'; }
+    else if (j.action === 'reserved_off') { freed = 6.9 * GB; msg = 'Reserved storage turned off.'; out = '> dism.exe /Online /Get-ReservedStorageState\nReserved storage is enabled.\n\n> dism.exe /Online /Set-ReservedStorageState /State:Disabled\nThe operation completed successfully.'; }
+    else if (j.action === 'reserved_on') { msg = 'Reserved storage turned on.'; out = '> dism.exe /Online /Set-ReservedStorageState /State:Enabled\nThe operation completed successfully.'; }
+    else if (j.action === 'wsl_shutdown') { msg = 'WSL was shut down.'; }
+    else if (j.action.startsWith('open_')) { msg = `Opened ${j.command}.`; }
+    freeBytes += freed;
+    if (freed && j.action !== 'compact_vhdx' && j.action !== 'reserved_on') msg = msg.replace(/\.$/, '') + `. Freed ${(freed / GB).toFixed(1)} GB (C: now ${(freeBytes / GB).toFixed(1)} GB free).`;
+    hrLast = { ...hrLast, running: false, done: true, phase: 'done', elapsed: 0, result: { ok: true, message: msg, size_before: before, size_after: after, freed, free_after: freeBytes, output_tail: out, skipped: false } };
+  };
+  const ADMIN = new Set(['hibernate_off', 'hibernate_reduced', 'hibernate_on', 'compact_vhdx', 'component_cleanup', 'reserved_off', 'reserved_on', 'measure_restore_points', 'clear_delivery_opt']);
+  const hiddenPreflight = () => ({ ok: true, warning: null, block: null });
+
   let startupOn = false;
   const api = {
     async setup_check() {
@@ -525,6 +627,32 @@
     },
     async caches_progress() { await wait(40); cacheTick(); return { ...cacheLast }; },
     async caches_overflow_answer() { await wait(50); return { error: 'Linis isn\'t waiting for an answer any more.' }; },
+    // ---- big hidden files
+    async hidden_list(refresh) {
+      await wait(refresh ? 700 : 250);
+      hiddenTick();
+      return { items: JSON.parse(JSON.stringify(hiddenRows())), total: hiddenTotal(), preflight: hiddenPreflight(), running: !!(hrJob && !hrJob.finished), measured_at: now() };
+    },
+    async hidden_run(key, action, options) {
+      await wait(150);
+      hiddenTick();
+      if (typeof key !== 'string' || typeof action !== 'string') return { error: 'Linis doesn\'t know that action. Nothing was changed.' };
+      const row = hiddenRows().find(r => r.key === key);
+      if (!row) return { error: 'Unknown item. Nothing was changed.' };
+      const a = row.actions.find(x => x.id === action);
+      if (!a) return { error: '\'' + action + '\' isn\'t available for ' + row.name + ' right now. Nothing was changed.' };
+      const opts = options || {};
+      for (const k of Object.keys(opts)) if (!(k in a.options)) return { error: 'Unknown option: ' + k + ' Nothing was changed.' };
+      if (a.blocked) return { error: a.blocked + ' Nothing was changed.' };
+      if (hrJob && !hrJob.finished) return { error: 'Another Windows change is still running. Wait for it to finish.' };
+      let command = a.command;
+      if (action === 'compact_vhdx' && opts.trim) command = 'wsl -d Ubuntu -u root fstrim -av ; wsl --shutdown ; ' + command;
+      if (action === 'compact_vhdx' && opts.sparse) command += ' ; wsl --manage Ubuntu --set-sparse true';
+      hrJob = { start: Date.now(), key, action, options: opts, command, finished: false };
+      hrLast = { ...hrBlank, running: true, key, action, label: a.label, command, started_at: now(), phase: a.admin ? 'waiting for Windows\' admin prompt' : 'starting' };
+      return { started: true, command, key, action };
+    },
+    async hidden_progress() { await wait(40); hiddenTick(); return { ...hrLast, result: hrLast.result ? { ...hrLast.result } : null }; },
     async overview() {
       await wait(200);
       const by = { high: { count: 0, bytes: 0 }, medium: { count: 0, bytes: 0 }, low: { count: 0, bytes: 0 } };
@@ -546,6 +674,7 @@
         screens: (({ analyzed, total, suggested, suggested_bytes }) => ({ analyzed, total, suggested, suggested_bytes }))(shotsStatus()),
         temp: tempPlan ? { old_bytes: tempPlan.totals.old_bytes, total_bytes: tempPlan.totals.total_bytes, days: tempPlan.days, when: tempPlan.created_at, from: 'plan' }
           : { old_bytes: 0, total_bytes: 0, days: 7, when: null, from: null },
+        hidden: { total: hiddenTotal(), items: hiddenRows().length, when: now() },
         caches: cachesListed ? { total: caches.filter(c => c.available).reduce((a, c) => a + c.size, 0), tools: caches.filter(c => c.available && c.size).length, when: now() } : null,
       };
     },
@@ -604,6 +733,11 @@
             { path: H + '\\AppData\\Local\\CapCut', size: 5.2 * GB, hint: 'CapCut data and cache', estimated: false },
             { path: H + '\\AppData\\Local\\Temp', size: 3.3 * GB, hint: 'Temporary files — safe to clear', estimated: false },
             { path: H + '\\AppData\\Roaming\\Spotify', size: 1.5 * GB, hint: 'Offline songs', estimated: false },
+            { path: H + '\\AppData\\Local\\Docker', size: 5.2 * GB, hint: 'Docker disk images. Run  docker system prune  (or use Docker Desktop > Troubleshoot > Clean).', estimated: false },
+          ] },
+          { title: 'Windows (C:\\)', path: 'C:\\', total: 18.5 * GB, rows: [
+            { path: 'C:\\hiberfil.sys', size: 9.5 * GB, hint: 'Hibernation file. Turn hibernation off or make it smaller in Big hidden files (linis system).', estimated: false },
+            { path: 'C:\\pagefile.sys', size: 9.0 * GB, hint: 'Windows virtual memory file. Leave it (Big hidden files explains it).', estimated: false },
           ] },
         ],
       };
@@ -783,6 +917,11 @@
         const destination = /recycle/.test(t) ? 'recycle' : 'permanent';
         return { ...base, text: `I'll scan your Temp folder for files ${days ? 'older than ' + days + ' days' : 'not in use'} and show you the list first. Nothing is deleted until you press the red button.`,
           pending_action: { kind: 'temp_clean', app: null, target: null, summary: `Old temp files: ${days ? 'older than ' + days + ' days' : 'everything not in use'}, ${destination === 'recycle' ? 'to the Recycle Bin' : 'deleted permanently'}`, options: { days, destination } } };
+      }
+      if (t.includes('hibernat') || t.includes('compact') || t.includes('wsl') || t.includes('shrink')) {
+        const o = t.includes('hibernat') ? { key: 'hibernation', action: 'hibernate_off', options: {} } : t.includes('docker') ? { key: 'vhdx:docker-data', action: 'compact_vhdx', options: {} } : { key: 'vhdx:ubuntu', action: 'compact_vhdx', options: { trim: true } };
+        return { ...base, text: 'I can do that with Windows\' own command. I\'ll show you the exact command and what you give up first. Windows will ask for admin permission.',
+          pending_action: { kind: 'system_action', app: null, target: null, summary: o.key === 'hibernation' ? 'Turn off hibernation' : 'Compact ' + o.key.slice(5) + ' disk', options: o } };
       }
       if (t.includes('ollama') || t.includes('docker') || t.includes('cache')) {
         const docker = t.includes('docker');
