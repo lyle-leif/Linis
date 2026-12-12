@@ -296,7 +296,7 @@ _KEEP_NEWEST = 64
 
 
 def _walk(path: str, *, cancel: Callable[[], bool] | None, tick: Callable[[], None] | None,
-          cutoff: float | None = None, entry: os.DirEntry | None = None) -> _Node | None:
+          cutoff: float | None = None, entry: os.DirEntry | None = None, keep: bool = True) -> _Node | None:
     """Sizes and newest times of a file/folder tree, without following links. None = link/unreadable.
     ``entry``: its directory entry, whose stat Windows already gave us (no extra call per file)."""
     try:
@@ -316,16 +316,19 @@ def _walk(path: str, *, cancel: Callable[[], bool] | None, tick: Callable[[], No
         node.errors += 1
         node.newest = _ftime(st)
         return node
+    seen = False
     for e in entries:
         if cancel is not None and cancel():
             break
-        child = _walk(e.path, cancel=cancel, tick=tick, cutoff=cutoff, entry=e)
+        child = _walk(e.path, cancel=cancel, tick=tick, cutoff=cutoff, entry=e, keep=keep)
         if tick is not None:
             tick()
         if child is None:
             node.links += 1
             continue
-        node.children.append(child)
+        seen = True
+        if keep:
+            node.children.append(child)
         node.size += child.size
         node.files += child.files
         node.links += child.links
@@ -335,7 +338,7 @@ def _walk(path: str, *, cancel: Callable[[], bool] | None, tick: Callable[[], No
         if len(node.newest_files) > _KEEP_NEWEST * 2:
             node.newest_files.sort(reverse=True)
             del node.newest_files[_KEEP_NEWEST:]
-    if not node.children:
+    if not seen:
         node.newest = _ftime(st)       # an empty folder: its own times
     node.newest_files.sort(reverse=True)
     del node.newest_files[_KEEP_NEWEST:]
@@ -537,7 +540,7 @@ def refuse(ctx: Context, path: str, root: str, cutoff: float | None) -> tuple[st
         why = cleanup._hard_refusal(ctx, real)
         if why is not None:
             return why, None
-    node = _walk(path, cancel=None, tick=None)
+    node = _walk(path, cancel=None, tick=None, keep=False)    # totals only: a big folder stays small in memory
     if node is None:
         return "is a link/junction — never followed or removed", None
     if node.links:
@@ -628,7 +631,8 @@ def execute(ctx: Context, conn, plan_: TempPlan, ids: list[int], destination: st
             ask_overflow: Callable[[int], bool] | None = None,
             progress: Callable[[int, int, str], None] | None = None,
             cancel: Callable[[], bool] | None = None, inuse: InUse | None = None,
-            label: str = LABEL, elevate: Callable | None = None) -> CleanResult:
+            label: str = LABEL, elevate: Callable | None = None,
+          on_check: Callable[[int, int], None] | None = None) -> CleanResult:
     """Delete (or recycle) only the picked items of ``plan_``, each re-checked first."""
     destination = destination or settings(conn)["destination"]
     if destination not in DESTINATIONS:
@@ -668,7 +672,13 @@ def execute(ctx: Context, conn, plan_: TempPlan, ids: list[int], destination: st
 
     # ---- check everything first (recycle mode needs the real sizes to decide about overflow)
     ready: list[tuple[TempItem, _Node]] = []
-    for it in mine:
+    for k, it in enumerate(mine):
+        if cancel is not None and cancel():
+            res.cancelled = True
+            ready, win_items = [], []
+            break
+        if on_check:
+            on_check(k, len(mine))
         if _inside_any(it.path, never):
             skip(it, "is in your Never touch list")
             continue
@@ -681,6 +691,8 @@ def execute(ctx: Context, conn, plan_: TempPlan, ids: list[int], destination: st
             skip(it, why)
             continue
         ready.append((it, node))
+    if on_check and not res.cancelled:
+        on_check(len(mine), len(mine))        # now asking Windows which files are open
     busy = inuse.open_in_many([[f for _, f in nd.newest_files] for _, nd in ready], cancel=cancel)
     if busy:
         for k in sorted(busy):

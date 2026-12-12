@@ -659,6 +659,10 @@ class Api:
 
     def history(self) -> dict:
         def go():
+            from linis.core import autoclean
+
+            if not self._temp_busy():
+                autoclean.close_interrupted(self._ctx, self.conn)
             out = []
             for b in cleanup.history(self.conn):
                 out.append({"id": b["id"], "label": b.get("label"), "started_at": b.get("started_at"),
@@ -938,7 +942,7 @@ class Api:
     @staticmethod
     def _tc_blank() -> dict:
         return {"running": False, "i": 0, "n": 0, "current_name": "", "overflow": None, "done": False,
-                "error": None, "started_at": None, "result": None}
+                "error": None, "started_at": None, "result": None, "checking": False}
 
     def _ts_set(self, **kw) -> None:
         with self._t_lock:
@@ -1140,13 +1144,17 @@ class Api:
             conn = db.open_db(self._ctx)
 
             def progress(i: int, n: int, name: str) -> None:
-                self._tc_set(i=i, n=n, current_name=os.path.basename(str(name))[:160])
+                self._tc_set(i=i, n=n, current_name=os.path.basename(str(name))[:160], checking=False)
+
+            def on_check(i: int, n: int) -> None:
+                self._tc_set(i=i, n=n, current_name="", checking=True)
 
             def ask(nbytes: int) -> bool:
                 return self._tc_ask.ask(nbytes, self._tc_set, self._tc_cancel.is_set)
 
             res = temp_clean.execute(self._ctx, conn, p, ids, dest, ask_overflow=ask, progress=progress,
-                                     cancel=self._tc_cancel.is_set, **_accepts(temp_clean.execute, self._temp_kwargs))
+                                     cancel=self._tc_cancel.is_set,
+                                     **_accepts(temp_clean.execute, {"on_check": on_check, **self._temp_kwargs}))
             names = {it.path: self._rel(it.path, it.root) for it in p.items}
             self._drop_done(p, res)
             result = {"message": res.message, "bytes_freed": res.bytes_freed, "free_after": res.free_after,
@@ -1204,7 +1212,7 @@ class Api:
     def temp_clean_progress(self) -> dict:
         with self._t_lock:
             out = {k: self._tc[k] for k in ("running", "i", "n", "current_name", "overflow", "done", "error",
-                                             "started_at")}
+                                             "started_at", "checking")}
             r = self._tc["result"]
             out["result"] = {**r, "skipped": [dict(x) for x in r["skipped"]]} if r else None
             return out

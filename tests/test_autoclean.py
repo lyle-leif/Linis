@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from linis.core import autoclean, temp_clean
+from linis.core import autoclean, db, temp_clean
 from linis.core.inuse import InUse
 from linis.devtools.sandbox import set_times
 
@@ -132,3 +132,33 @@ def test_gui_main_routes_auto_clean(monkeypatch, sandbox):
     monkeypatch.setattr(autoclean, "run_auto", lambda ctx: seen.append(ctx.home) or 0)
     assert gm.main(["--sandbox", str(sandbox), "--auto-clean"]) == 0
     assert seen == [sandbox]
+
+
+def test_a_leftover_lock_file_does_not_block(ctx):
+    ctx.data_dir.mkdir(parents=True, exist_ok=True)
+    (ctx.data_dir / autoclean.LOCK).write_text("31384")        # left by a program that was closed
+    assert autoclean.acquire(ctx)
+    assert not autoclean.acquire(ctx)                           # held: one cleanup at a time
+    autoclean.release(ctx)
+    assert autoclean.acquire(ctx)
+    autoclean.release(ctx)
+
+
+def test_cut_off_cleanup_is_marked_interrupted(ctx):
+    conn = db.open_db(ctx)
+    bid = conn.execute("INSERT INTO batches(started_at, status, label) VALUES (1, 'running', ?)",
+                       (temp_clean.LABEL,)).lastrowid
+    conn.commit()
+    status = lambda: conn.execute("SELECT status FROM batches WHERE id = ?", (bid,)).fetchone()[0]
+    assert autoclean.acquire(ctx)
+    assert autoclean.close_interrupted(ctx, conn) == 0 and status() == "running"   # still going
+    autoclean.release(ctx)
+    assert autoclean.close_interrupted(ctx, conn) == 1 and status() == "interrupted"
+
+
+def test_checking_keeps_no_child_nodes_and_reports_progress(ctx, tmp_path):
+    d = tmp_path / "big" / "sub"
+    d.mkdir(parents=True)
+    (d / "a.bin").write_bytes(b"12345")
+    node = temp_clean._walk(str(tmp_path / "big"), cancel=None, tick=None, keep=False)
+    assert node.children == [] and node.size == 5 and node.files == 1 and len(node.newest_files) == 1

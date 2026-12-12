@@ -10,6 +10,7 @@ a History batch "Old temporary files (automatic)".
 
 from __future__ import annotations
 
+import msvcrt
 import os
 import shutil
 import subprocess
@@ -77,26 +78,64 @@ def _lock(ctx: Context) -> Path:
     return ctx.data_dir / LOCK
 
 
+_held: dict[str, int] = {}     # lock path -> open file descriptor (this process)
+
+
 def acquire(ctx: Context) -> bool:
-    """One cleanup at a time (the window's Clean up and the weekly run)."""
+    """One cleanup at a time (the window's Clean up and the weekly run).
+
+    A Windows file lock, not just a file: if the holder is closed or crashes, Windows
+    releases it at once, so a leftover file never blocks the next cleanup."""
     ctx.data_dir.mkdir(parents=True, exist_ok=True)
     p = _lock(ctx)
     try:
-        if p.exists() and time.time() - p.stat().st_mtime > 6 * 3600:
-            p.unlink()                       # a stale lock from a crash
-        fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        os.write(fd, str(os.getpid()).encode())
-        os.close(fd)
-        return True
+        fd = os.open(p, os.O_CREAT | os.O_RDWR)
     except OSError:
         return False
+    try:
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    except OSError:
+        os.close(fd)
+        return False
+    _held[str(p)] = fd
+    return True
 
 
 def release(ctx: Context) -> None:
+    p = _lock(ctx)
+    fd = _held.pop(str(p), None)
+    if fd is None:
+        return                               # not ours to release
     try:
-        _lock(ctx).unlink()
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
     except OSError:
         pass
+    os.close(fd)
+    try:
+        p.unlink()
+    except OSError:
+        pass
+
+
+def close_interrupted(ctx: Context, conn) -> int:
+    """A temp cleanup still marked 'running' while nobody holds the lock was cut off
+    (the app was closed or crashed). Say so in History, with what it got through."""
+    if not acquire(ctx):
+        return 0                              # one really is running
+    try:
+        rows = conn.execute("SELECT id FROM batches WHERE status = 'running' AND label IN (?, ?)",
+                            (temp_clean.LABEL, LABEL)).fetchall()
+        for row in rows:
+            n, size = conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM batch_items "
+                "WHERE batch_id = ? AND status IN ('recycled', 'deleted_permanently')", (row[0],)).fetchone()
+            conn.execute("UPDATE batches SET status = 'interrupted', finished_at = ?, file_count = ?, "
+                         "total_bytes = ? WHERE id = ?", (time.time(), n, size, row[0]))
+        conn.commit()
+        return len(rows)
+    finally:
+        release(ctx)
 
 
 def run_auto(ctx: Context, *, notify: Callable[[str], None] | None = None,

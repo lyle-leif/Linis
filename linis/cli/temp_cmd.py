@@ -187,7 +187,13 @@ def clean_flow(ctx, conn, *, days: int | None = None, destination: str | None = 
         return _ask_yes(f"{human_size(n)} doesn't fit in the Recycle Bin. Delete that part permanently? "
                         "This can't be undone.")
 
+    from linis.core import autoclean
+
     from .screens_cmd import _CtrlC
+
+    if not autoclean.acquire(ctx):
+        console.print("[warn]Another cleanup is running. Try again when it has finished. Nothing was deleted.[/]")
+        raise typer.Exit(1)
 
     with _CtrlC() as stop, Progress(
         SpinnerColumn(style="silver"), TextColumn("[silver]{task.description}"),
@@ -199,9 +205,15 @@ def clean_flow(ctx, conn, *, days: int | None = None, destination: str | None = 
         def progress(i: int, n: int, name: str) -> None:
             bar.update(task, total=n, completed=i - 1, description=f"Cleaning · {i}/{n}", detail=name[:48])
 
-        res = temp_clean.execute(ctx, conn, p, [i.id for i in keep], dest,
-                                 ask_overflow=ask_overflow if dest == "recycle" else None,
-                                 progress=progress, cancel=lambda: stop.hit)
+        def checking(i: int, n: int) -> None:
+            bar.update(task, total=n, completed=i, description="Checking", detail="")
+
+        try:
+            res = temp_clean.execute(ctx, conn, p, [i.id for i in keep], dest,
+                                     ask_overflow=ask_overflow if dest == "recycle" else None,
+                                     progress=progress, cancel=lambda: stop.hit, on_check=checking)
+        finally:
+            autoclean.release(ctx)
     console.print(("[ok]✓[/] " if (res.deleted or res.recycled or res.partial) else "") + escape(res.message))
     for path, why in res.skipped[:8]:
         console.print(f"   [muted]skipped {escape(os.path.basename(path))}: {escape(why)}[/]")

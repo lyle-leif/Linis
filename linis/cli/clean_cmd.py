@@ -120,7 +120,11 @@ def history() -> None:
     """Past cleanups and whether they can still be undone."""
     from .main import get_ctx
 
-    conn = db.open_db(get_ctx())
+    from linis.core import autoclean
+
+    ctx = get_ctx()
+    conn = db.open_db(ctx)
+    autoclean.close_interrupted(ctx, conn)
     rows = cleanup.history(conn)
     if not rows:
         console.print("[muted]No cleanups yet.[/]")

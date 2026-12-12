@@ -1983,7 +1983,7 @@
       const p = await callRaw('temp_clean_progress');
       if (!p || p.error) { polling = false; return; }
       T.clean = p;
-      progressInto(box, p, 'Cleaning', p.n ? `${p.i.toLocaleString()} of ${p.n.toLocaleString()}` + (p.current_name ? ` · ${p.current_name}` : '') : 'Checking…',
+      progressInto(box, p, 'Cleaning', p.checking ? (p.i < p.n ? `Checking ${p.i.toLocaleString()} of ${p.n.toLocaleString()} before deleting anything…` : 'Looking for files in use…') : p.n ? `${p.i.toLocaleString()} of ${p.n.toLocaleString()}` + (p.current_name ? ` · ${p.current_name}` : '') : 'Checking…',
         async () => { await call('temp_clean_cancel'); toast('Stopping after the current file…', 'info', 2500); });
       if (p.overflow && !asked) {
         asked = true;
