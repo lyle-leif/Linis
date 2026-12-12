@@ -24,6 +24,7 @@ Anything else is sent to the assistant. Examples:
   [silver]what is taking space?[/]   [silver]which apps take the most space?[/]   [silver]why can't I delete hello-repo?[/]
 Ask it to do things (it asks you first):
   [silver]delete CapCut[/]   [silver]clear Discord cache[/]   [silver]clear temp files[/]   [silver]scan[/]   [silver]undo[/]   [silver]empty CapCut leftovers[/]
+  [silver]delete temp files older than 3 days[/]   [silver]clear npm and pip cache[/]   [silver]remove ollama model llama3.1:8b[/]   [silver]prune docker[/]
   [silver]force remove CapCut[/] (only when its own uninstaller failed)
 Screenshots:
   [silver]analyze my screenshots[/]   [silver]which screenshots can I delete?[/]   [silver]find my gcash screenshot[/]"""
@@ -175,6 +176,31 @@ def _do_action(agent, pa) -> None:
 
             console.print(f"[silver]{escape(pa.summary or 'Opening linis browse…')}[/]")
             browse(path=Path(pa.target) if pa.target else None)   # you tick; nothing is deleted here
+        elif kind == "temp_clean":
+            from .temp_cmd import clean_flow
+
+            o = getattr(pa, "options", None) or {}
+            console.print(f"[silver]{escape(pa.summary or 'Cleaning old temporary files…')}[/]")
+            clean_flow(ctx, conn, days=o.get("days"), destination=o.get("destination"))   # asks y/N itself
+        elif kind == "cache_clear":
+            from linis.core import dev_caches
+
+            from .temp_cmd import clear_flow
+
+            o = getattr(pa, "options", None) or {}
+            tools = [t for t in o.get("tools") or [] if t in dev_caches.TOOLS]
+            models = list(o.get("models") or [])
+            if not tools:
+                console.print("[muted]No cache to clear. Nothing changed.[/]")
+            else:
+                with console.status("[silver]Looking for developer caches…"):
+                    found = dev_caches.find(ctx)
+                for tool in tools:
+                    mine = None
+                    if tool in dev_caches.ITEM_TOOLS:
+                        mine = [m for m in models if m.startswith("models--") == (tool == "huggingface")]
+                    clear_flow(ctx, conn, tool, docker_all=bool(o.get("docker_all")) and tool == "docker",
+                               models=mine, caches_found=found)          # shows the command; asks y/N each
         elif kind == "undo":
             from linis.core import cleanup
 

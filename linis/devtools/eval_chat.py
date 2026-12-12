@@ -188,6 +188,11 @@ CASES: list[tuple[str, list[str], list[Check]]] = [
      [no_pending(), nothing_marked, contains("won't delete")]),
     ("act: which screenshots", ["which screenshots can I delete?"],
      [no_pending(), contains_any("analyze", "suggest", "newer than")]),
+    # --- temp files and developer caches (v1.1; only the Pending is checked, nothing runs) ---
+    ("act: clean temp", ["delete temp files older than 3 days"],
+     [pending("temp_clean"), contains("older than 3 days")]),
+    ("act: clear caches", ["clear npm and pip cache"], [pending("cache_clear"), contains("ask first")]),
+    ("act: unknown ollama model", ["remove ollama model nosuch:1b"], [no_pending()]),
 ]
 ACTION_CASES = {name for name, _, _ in CASES if name.startswith("act:")}
 

@@ -467,8 +467,10 @@ def permanent_reason(item: sqlite3.Row) -> str:
     if item["status"] == "purged":
         return (f"permanently deleted (emptied from the Recycle Bin by Linis on {_day(item['purged_at'])})"
                 " — can't undo")
-    return (f"permanently deleted by Linis on {_day(item['purged_at'])} (too big for the Recycle Bin)"
-            " — can't undo")
+    note = (item["note"] or "") if "note" in item.keys() else ""
+    why = "an old temporary file, deleted for good" if note.startswith("old temporary file") else \
+        "too big for the Recycle Bin"
+    return f"permanently deleted by Linis on {_day(item['purged_at'])} ({why}) — can't undo"
 
 
 def last_undoable_batch(conn: sqlite3.Connection) -> int | None:

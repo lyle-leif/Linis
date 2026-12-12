@@ -29,6 +29,9 @@ Sizes are bytes (int). Times are unix seconds (float) or null.
  "screens": {"analyzed": 0, "total": 0, "suggested": 0, "suggested_bytes": 0}}
 ```
 `screens` is cheap (no Ollama or OCR check) and falls back to zeros if anything goes wrong.
+`temp` is `temp_clean.summary`: `{"old_bytes", "total_bytes", "days", "when", "from": "plan"|"storage"|null}`
+(cheap, never fails; `from: null` means "scan to see"). `caches` is `{"total", "tools", "when"}` only when
+`caches_list` already ran in this window, else `null` (the Overview never runs the tools).
 
 ### Setup and Start with Windows (v1.0)
 - `setup_check()` returns `{"ok": bool, "items": [{"key", "name", "ok", "detail", "fix", "optional"}]}`.
@@ -116,7 +119,7 @@ own thread with its own SQLite connection. Progress is kept in a lock-protected 
 - `screens_forget(confirm)` requires `confirm == "forget"` (typed by the user; case and surrounding spaces are ignored). It erases the stored text, captions, tags and thumbnails, then refreshes the suggestions. The screenshots themselves are untouched. Returns `{"forgotten": n}`. Refused while a run is going.
 
 ## Chat
-`chat(text)` returns `{"text", "tables": [{"title", "columns", "rows"}], "pending_action": {"kind", "app", "target", "summary", "needs_typed_name"} | null, "overrides": [{"id", "name", "evidence"}], "model"}`
+`chat(text)` returns `{"text", "tables": [{"title", "columns", "rows"}], "pending_action": {"kind", "app", "target", "summary", "needs_typed_name", "options"} | null, "overrides": [{"id", "name", "evidence"}], "model"}`
 
 The UI acts on `pending_action`, and every action asks first:
 - `remove_app` opens the Apps removal wizard for `app`.
@@ -126,3 +129,81 @@ The UI acts on `pending_action`, and every action asks first:
 - `open` confirms, then calls `open_target`.
 - `scan`, `quick`, `clean` and `undo` call the methods above after a confirm dialog. `clean` shows `clean_preview` first.
 - `empty_leftovers` opens the Recycle Bin page filtered to `app`.
+- `temp_clean` (`options: {"days", "destination"}`) opens the Clean page's temp card, sets the pickers, starts
+  `temp_scan_start`, and when the scan ends opens the confirm with every item selected. Nothing is deleted
+  until the user presses the red button.
+- `cache_clear` (`options: {"tools", "models", "docker_all"}`) scrolls to the caches card and opens the Clear
+  confirm for `tools[0]`, with `models` ticked and, if `docker_all`, the Docker options ticked.
+
+## Temporary files & caches (v1.1, PRD S24/S25)
+The top of the Clean page. **The page never sends a path** (S20): temp items are ids from the current
+plan, caches are a tool name, option keys and model names. Every long job runs on its own thread with its
+own SQLite connection; the page polls `*_progress` every ~500 ms. Only a real `true` (or `"true"`) is yes.
+
+### Old temporary files
+- `temp_scan_start(days=null, include_windows=null)` → `{"started": true, "days"}` or `{"error"}`.
+  `days` is one of 1, 3, 7, 30, 0 (0 = everything not in use; null = the saved setting).
+  `include_windows` null = the saved `windows` setting. Refused while a scan or a clean is running. Read-only.
+- `temp_scan_progress()` → `{"running", "i", "n", "current_name", "done", "cancelled", "error", "started_at", "result"}`.
+  `i` of `n` top-level entries; `current_name` is a name, never a path. `result`: `{"items", "old_bytes", "seconds"}`.
+- `temp_scan_cancel()` → `{"ok": true, "running"}`. A cancelled scan never replaces the last full one.
+- `temp_scan_result()` → `{"has_plan": false}` or the plan for the page:
+  ```json
+  {"has_plan": true, "earlier": false, "created_at": 0, "days": 7, "cutoff": 0, "roots": ["C:\\...\\Temp"],
+   "seconds": 0, "cancelled": false,
+   "totals": {"total_bytes", "total_files", "old_bytes", "new_bytes", "in_use_bytes", "never_bytes",
+              "items", "links", "errors", "truncated"},
+   "sources": [{"name", "owner", "size", "old_bytes", "items"}],
+   "items": [{"id", "name", "top", "root", "owner", "size", "files", "newest", "is_dir"}],
+   "more": 0, "more_bytes": 0, "more_ids": [0],
+   "in_use": [{"name", "why", "size"}]}
+  ```
+  The plan is kept in memory and saved (`~\.linis\temp_plan.json`); in a new window the saved one comes
+  back with `earlier: true`. `sources`: top 12 by what can go. `items`: biggest first, at most 500;
+  `more` / `more_bytes` / `more_ids` are the rest (ids are stable, so "select all" can include them).
+  `name` is the path relative to its root (display only); `root` is an index into `roots`. `in_use`: top 20.
+- `temp_clean_start(ids, destination)` → `{"started": true, "items", "bytes", "destination"}` or `{"error"}`.
+  `ids`: a list of ints from the current plan; anything else (strings, paths, bools) is ignored, unknown
+  ids are ignored, nothing left = error. `destination`: `"permanent"` or `"recycle"`. Refused while a scan or
+  clean runs, and when another cleanup (the weekly run) holds `autoclean`'s lock ("Another cleanup is
+  running"). `temp_clean.execute` re-checks every item right before deleting it. Afterwards the cleaned
+  items are taken out of the plan (`temp_scan_result` shows what is left).
+- `temp_clean_progress()` → `{"running", "i", "n", "current_name", "overflow", "done", "error", "started_at", "result"}`.
+  `overflow` (bytes) is set while the job waits for the user: Recycle mode, and that much doesn't fit in the
+  bin. The page asks "X GB doesn't fit in the Recycle Bin. Delete that part permanently?" and answers with
+  `temp_overflow_answer(yes)`. No answer in 10 minutes (or Cancel) = no, and "no" deletes nothing.
+  `result`: `{"message", "bytes_freed", "free_after", "bytes_removed", "destination", "batch_id", "deleted",
+  "recycled", "partial", "skipped_count", "skipped": [{"name", "why"}] (top 20), "locked_files", "cancelled", "declined"}`.
+- `temp_clean_cancel()` → `{"ok": true, "running"}`; stops between files (and answers a pending question with no).
+- `temp_overflow_answer(yes)` → `{"ok": true}`, or `{"error"}` when nothing is waiting.
+
+### Settings
+- `temp_settings_get()` → `{"older_days", "destination", "never": ["path"], "windows", "auto": "off"|"weekly",
+  "auto_enabled", "day_choices", "destinations", "windows_temp"}`. `auto_enabled` is whether the
+  Task Scheduler task exists. `never` paths are for display only.
+- `temp_settings_set(key, value)` → the same dict, or `{"error"}` with the validation message. Keys:
+  `older_days` (1/3/7/30/0), `destination` (`permanent`/`recycle`), `windows` (bool: also scan
+  `C:\Windows\Temp`, deleted through the admin helper), `auto` (`weekly` creates the task `\Linis\Temp clean`,
+  `off` removes it). `never` / `always` can't be set here (they'd need paths).
+- `temp_never_add(id)` → `{"ok", "name", "removed", "bytes"}`. Adds the item's TOP-LEVEL folder inside its
+  Temp root (worked out in Python from the id) to Never touch, and takes that folder's items out of the
+  current plan (their bytes move to `never_bytes`). Refused while a clean runs.
+- `temp_never_remove(index)` → the settings dict. `index` into `never`.
+
+### Developer caches
+- `caches_list(refresh=false)` → `{"caches": [{"tool", "label", "available", "size", "path", "command", "hint",
+  "note", "items": [{"name", "size", "detail"}] | null, "options": {"key": "label"}}], "measured_at", "total"}`.
+  Runs `dev_caches.find` (short timeouts) in the calling thread, not the worker; cached for 60 s
+  (`refresh` = measure again). `command` is the joined command line, for display. A row with
+  `available: false` is "not installed"; a row with no `command` and no `items` is hint-only.
+- `caches_commands(tool, options=null, items=null)` → `{"tool", "label", "commands": ["…"], "items": [...], "bytes"}`.
+  Read-only: the exact commands a clear would run (for the confirm dialog). Same checks as `caches_clear`.
+- `caches_clear(tool, options=null, items=null)` → `{"started": true, "tool", "commands"}` or `{"error"}`.
+  Checked BEFORE anything runs: `tool` must be in `dev_caches.TOOLS` and installed; `options` a dict whose
+  keys are in that row's `options` (true values only); `items` a list of names from that row's `items`
+  (required, non-empty, for model rows; refused for other rows); then `dev_caches.commands_for` must accept
+  them. One clear at a time.
+- `caches_progress()` → `{"running", "tool", "overflow", "done", "error", "started_at", "result": {"tool", "ok",
+  "message", "bytes_freed", "partial", "output"}}`. `overflow` (bytes) is set when Hugging Face model
+  folders don't fit in the Recycle Bin; answer with `caches_overflow_answer(yes)` (no answer = no).
+- `caches_overflow_answer(yes)` → `{"ok": true}` or `{"error"}`.

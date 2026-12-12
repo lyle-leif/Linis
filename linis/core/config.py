@@ -49,6 +49,13 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "ollama_url": "http://localhost:11434",
     "vision_model": "auto",  # screenshots: "auto" = qwen2.5vl:3b etc. if installed, "off" = text only
     "agent_max_steps": 6,  # tool-call rounds per question for the chat assistant
+    # Old temporary files (temp_clean, PRD S24)
+    "temp_older_days": 7,          # 1, 3, 7, 30, or 0 = everything not in use
+    "temp_destination": "permanent",   # or "recycle"
+    "temp_never": [],              # folders never touched
+    "temp_always": [],             # folders cleaned at any age (still never while in use)
+    "temp_windows": False,         # also C:\\Windows\\Temp (admin prompt)
+    "temp_auto": "off",            # "weekly" = Task Scheduler runs Linis --auto-clean
 }
 
 

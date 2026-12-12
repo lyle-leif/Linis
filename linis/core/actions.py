@@ -26,10 +26,14 @@ from .config import Context
 class Pending:
     kind: str            # "remove_app" | "clear_cache" | "force_remove" | "open" | "scan" | "quick" | "clean" | "undo"
     #                      | "empty_leftovers" | "screens_analyze" | "screens_browse" (target = folder to browse)
+    #                      | "temp_clean" | "cache_clear" (see ``options``)
     app: str | None = None       # exact installed app name (remove_app, clear_cache, force_remove, empty_leftovers)
     target: str | None = None    # for "open": a URI (ms-settings:storagesense, ms-settings:appsfeatures) or folder path
     summary: str = ""            # one line repeated before acting, e.g. "Removing CapCut…"
     needs_typed_name: bool = False   # a programming tool: the user must type the app's exact name first
+    # temp_clean / cache_clear: {"days": 1|3|7|30|0|None, "destination": "permanent"|"recycle"|None,
+    #                            "tools": [...], "models": [...], "docker_all": bool}  (None = the saved setting)
+    options: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -699,6 +703,229 @@ def screenshots_route(ctx: Context, conn: sqlite3.Connection, text: str, p: Pars
 
 
 # --------------------------------------------------------------------------- #
+# Old temp files and developer caches (temp_clean.py / dev_caches.py, PRD S24/S25).
+# Always a Pending that the terminal confirms; the reply states the options understood.
+# --------------------------------------------------------------------------- #
+DEV_VERB_RE = re.compile(r"(?<![\w-])(clean|clear|delete|remove|prune|purge|empty|free up|free|erase|wipe|trash|"
+                         r"get rid of|i-?delete|burahin|bura|tanggalin|alisin|linisin|lilinisin|"
+                         r"paki-?linis(?:in)?)(?![\w])")
+TAGALOG_VERB_RE = re.compile(r"(?<![\w-])(burahin|tanggalin|alisin|linisin|lilinisin|paki-?linis(?:in)?)(?![\w])")
+DEV_TOOL_RE = re.compile(r"(?<![\w.-])(npm|pnpm|yarn|pip|nuget|dotnet|\.net|gradle|docker|ollama|hugging ?face|hf)"
+                         r"(?![\w-])")
+_TOOL_CANON = {"dotnet": "nuget", ".net": "nuget", "hugging face": "huggingface", "huggingface": "huggingface",
+               "hf": "huggingface"}
+_CACHE_WORD = re.compile(r"\b(caches?|store|stores)\b")
+_DAYS_RE = re.compile(r"\b(\d+|a|an|one|isang)\s*-?\s*(days?|araw|weeks?|linggo|months?|buwan)\b")
+_NOT_IN_USE_RE = re.compile(r"\b(not (?:being )?(?:in )?use[d]?|any age|everything|hindi ginagamit)\b")
+_RECYCLE_RE = re.compile(r"\b(recycle ?bin|recycling bin|recycle|basurahan)\b")
+_PERMANENT_RE = re.compile(r"\b(permanent(?:ly)?|for good|forever)\b")
+_DOCKER_ALL_RE = re.compile(r"(?<![\w-])(all|-a|everything|images?|volumes?|lahat)(?![\w-])")
+_CMD_TEXT = {"npm": "npm cache clean --force", "pnpm": "pnpm store prune", "yarn": "yarn cache clean",
+             "pip": "py -m pip cache purge", "nuget": "dotnet nuget locals all --clear",
+             "docker": "docker system prune -f", "ollama": "ollama rm <model>"}
+_MODEL_STOP = {"model", "models", "the", "my", "a", "an", "and", "ang", "mo", "yung", "na", "po", "please", "pls",
+               "cache", "caches", "from", "in", "on", "of", "to", "all", "old", "ko", "these", "those", "this", "that",
+               "both", "also", "with", "plus", "hub", "folder", "folders", "up", "space", "disk", "linis", "hey",
+               "hi", "can", "you", "i", "want", "rm", "it", "them", "named", "called", "llm", "llms", "local",
+               "ai", "face", "hugging", "huggingface", "hf", "ollama", "paki", "lang", "nalang", "naman", "your",
+               "free", "get", "rid", "now", "too", "files", "file", "or", "via", "could", "would", "will",
+               "kindly", "plz", "just", "go", "ahead", "for", "me", "us"}
+
+
+def _days_phrase(days: int) -> str:
+    return "that aren't in use (any age)" if days == 0 else f"older than {days} day{'s' if days != 1 else ''}"
+
+
+def parse_temp_options(low: str) -> dict:
+    """{"days": 1|3|7|30|0|None, "destination": "permanent"|"recycle"|None} (+ "too_long": n when > 30 days)."""
+    days: int | None = None
+    out: dict = {}
+    m = _DAYS_RE.search(low)
+    if m:
+        n = int(m.group(1)) if m.group(1).isdigit() else 1
+        unit = m.group(2)
+        n *= 7 if unit.startswith(("week", "linggo")) else 30 if unit.startswith(("month", "buwan")) else 1
+        if n > 30:
+            out["too_long"] = n
+        else:
+            days = next(c for c in (1, 3, 7, 30) if c >= max(1, n))
+    elif _NOT_IN_USE_RE.search(low):
+        days = 0
+    dest = "recycle" if _RECYCLE_RE.search(low) else "permanent" if _PERMANENT_RE.search(low) else None
+    out.update(days=days, destination=dest)
+    return out
+
+
+def _dev_imperative(low: str) -> re.Match | None:
+    """The cleaning verb, when the message asks for it (not a question, not negated)."""
+    rest = _GREETING.sub("", low, count=1)
+    for _ in range(4):
+        m = _POLITE.match(rest) or _FILLER.match(rest)
+        if not m or not m.group(0):
+            break
+        rest = rest[m.end():]
+    m = DEV_VERB_RE.match(rest) or TAGALOG_VERB_RE.search(low)
+    if m is None:
+        return None
+    vm = DEV_VERB_RE.search(low) if m.re is DEV_VERB_RE else m
+    before = [w.strip(",.!?") for w in low[:vm.start()].split()][-3:]
+    if any(w in _NEGATIONS or w.startswith("'di") for w in before):
+        return None
+    return m
+
+
+def _temp_request(conn: sqlite3.Connection, low: str) -> ActionResult:
+    from . import temp_clean
+
+    opts = parse_temp_options(low)
+    if "too_long" in opts:
+        return ActionResult("temp_options", f"I can look for temp files older than 1, 3, 7 or 30 days (or everything "
+                                            f"that isn't in use), not {opts['too_long']} days. Say e.g. \"delete temp "
+                                            "files older than 30 days\".",
+                            reason="Linis offers a few fixed cutoffs so the list it shows you is predictable.")
+    s = temp_clean.settings(conn)
+    days = opts["days"] if opts["days"] is not None else s["older_days"]
+    dest = opts["destination"] or s["destination"]
+    how = "move them to the Recycle Bin" if dest == "recycle" else "delete them permanently"
+    saved = [w for w, v in (("age", opts["days"]), ("destination", opts["destination"])) if v is None]
+    text = (f"I'll look for temp files {_days_phrase(days)} and {how} — I'll show you the list and ask first. "
+            "Files in use are skipped.")
+    if saved:
+        text += f" ({' and '.join(saved).capitalize()} from your saved settings.)"
+    options = {"days": opts["days"], "destination": opts["destination"], "tools": [], "models": [],
+               "docker_all": False}
+    return ActionResult("temp_clean", text,
+                        pending=Pending("temp_clean", summary="Cleaning old temporary files (you'll see the list and "
+                                                              "confirm first)…", options=options),
+                        reason="Programs leave files in Temp and rarely clean them up. Linis only takes items old "
+                               "enough (or not in use), re-checks each one right before deleting, skips anything in "
+                               "use or on your Never list, and asks you first.")
+
+
+def _model_tokens(text: str) -> list[str]:
+    toks = re.findall(r"[A-Za-z0-9][\w.:/-]*", text)
+    out = []
+    for t in toks:
+        t = t.rstrip(".,!?;")
+        low = t.lower()
+        if not t or low in _MODEL_STOP or DEV_VERB_RE.fullmatch(low) or DEV_TOOL_RE.fullmatch(low) \
+                or low in ("prune", "purge", "delete", "remove", "clear", "clean", "erase", "wipe", "trash"):
+            continue
+        out.append(t)
+    return out
+
+
+def _cache_request(ctx: Context, low: str, text: str, verb: str) -> ActionResult | None:
+    from . import dev_caches
+
+    tools: list[str] = []
+    for m in DEV_TOOL_RE.finditer(low):
+        t = _TOOL_CANON.get(m.group(1), m.group(1))
+        if t not in tools:
+            tools.append(t)
+    cache_word = bool(_CACHE_WORD.search(low))
+    keep: list[str] = []
+    for t in tools:
+        if t == "docker":
+            ok = verb in ("prune", "purge") or bool(re.search(r"\b(cache|data|images?|containers?|volumes?|build)\b",
+                                                              low))
+        elif t == "ollama":
+            ok = bool(re.search(r"\b(models?|cache)\b", low)) or ":" in low
+        elif t == "huggingface":
+            ok = bool(re.search(r"\b(models?|cache|hub)\b", low))
+        else:
+            ok = cache_word or verb in ("clear", "clean", "purge", "prune", "empty", "linisin", "lilinisin")
+        if ok:
+            keep.append(t)
+    if not keep:
+        return None
+    notes: list[str] = []
+    if "gradle" in keep:
+        keep.remove("gradle")
+        notes.append(dev_caches.GRADLE_HINT)
+    models: list[str] = []
+    if "ollama" in keep or "huggingface" in keep:
+        wanted = _model_tokens(text)
+        for tool in ("ollama", "huggingface"):
+            if tool not in keep:
+                continue
+            mine = [w for w in wanted if (w.startswith("models--") or "/" in w) == (tool == "huggingface")] \
+                if len([x for x in ("ollama", "huggingface") if x in keep]) > 1 else wanted
+            installed = dev_caches.items_for(ctx, tool)
+            what = "Ollama model" if tool == "ollama" else "Hugging Face model"
+            if installed is None:
+                keep.remove(tool)
+                notes.append(f"{'Ollama' if tool == 'ollama' else 'The Hugging Face hub'} isn't on this laptop, so "
+                             f"there's no {what} to remove.")
+                continue
+            names = [i.name for i in installed]
+            listing = ", ".join(f"{i.name} ({_size(i.size)})" for i in installed) or "none"
+            if not mine:
+                return ActionResult("cache_pick_model", f"Which {what}? Installed: {listing}. Say e.g. \"remove "
+                                                        f"{'ollama' if tool == 'ollama' else 'hugging face'} model "
+                                                        f"{names[0] if names else '<name>'}\".",
+                                    reason=f"I only remove {what}s you name exactly, so I never remove the wrong one.")
+            found, unknown = [], []
+            for w in mine:
+                hit = next((n for n in names if n == w), None)
+                if hit is None and tool == "ollama":
+                    hit = next((n for n in names if n == w + ":latest"), None)
+                if hit is None and tool == "huggingface":
+                    cand = w if w.startswith("models--") else "models--" + w.replace("/", "--")
+                    hit = next((n for n in names if n.lower() == cand.lower()), None)
+                (found if hit else unknown).append(hit or w)
+            if unknown:
+                return ActionResult("cache_unknown_model",
+                                    f"I can't find {what} {', '.join(repr(u) for u in unknown)}. Installed: {listing}. "
+                                    "Nothing changed.",
+                                    reason=f"I only remove {what}s that are in the exact installed list.")
+            models += [f for f in found if f not in models]
+    if not keep:
+        return ActionResult("cache_feedback", " ".join(notes) + " Nothing changed.",
+                            reason="Linis only runs each tool's own clear command, and only for tools it found.")
+    docker_all = "docker" in keep and bool(_DOCKER_ALL_RE.search(low))
+    parts = []
+    for t in keep:
+        if t == "ollama":
+            parts.append(f"remove the Ollama model(s) {', '.join(m for m in models if not m.startswith('models--'))}"
+                         " (ollama rm)")
+        elif t == "huggingface":
+            parts.append(f"move the Hugging Face model folder(s) {', '.join(m for m in models if m.startswith('models--'))}"
+                         " to the Recycle Bin")
+        elif t == "docker":
+            parts.append("prune Docker (docker system prune " + ("-a --volumes -f: this also removes unused images "
+                                                                  "and volumes)" if docker_all else "-f)"))
+        else:
+            parts.append(f"clear the {t} cache ({_CMD_TEXT[t]})")
+    text = ("I'll " + "; ".join(parts) + " — I'll show you the exact command and ask first for each one.")
+    if notes:
+        text += " " + " ".join(notes)
+    options = {"days": None, "destination": None, "tools": keep, "models": models, "docker_all": docker_all}
+    return ActionResult("cache_clear", text,
+                        pending=Pending("cache_clear", summary="Clearing developer caches (you'll see each command "
+                                                               "and confirm first)…", options=options),
+                        reason="Caches are copies the tools download again when they need them. Linis only runs "
+                               "each tool's own clear command, shows it to you, and asks first.")
+
+
+def temp_caches_route(ctx: Context, conn: sqlite3.Connection, text: str) -> ActionResult | None:
+    """"clean my temp files", "clear npm and pip cache", "remove ollama model llama3.1:8b", "prune docker"…
+    None = not about temp files or developer caches."""
+    low = _norm_text(text)
+    m = _dev_imperative(low)
+    if m is None:
+        return None
+    verb = m.group(1)
+    if DEV_TOOL_RE.search(low):
+        r = _cache_request(ctx, low, text, verb)
+        if r is not None:
+            return r
+    if TEMP_RE.search(low) and "uninstall" not in low:
+        return _temp_request(conn, low)
+    return None
+
+
+# --------------------------------------------------------------------------- #
 # The router
 # --------------------------------------------------------------------------- #
 def route(ctx: Context, conn: sqlite3.Connection, text: str, memory: intents.Memory | None = None
@@ -718,6 +945,9 @@ def route(ctx: Context, conn: sqlite3.Connection, text: str, memory: intents.Mem
     shots = screenshots_route(ctx, conn, text, p, memory)
     if shots is not None:
         return shots
+    dev = temp_caches_route(ctx, conn, text)
+    if dev is not None:
+        return dev
     if not p.negated:
         short = _short_commands(rest.rstrip("?"))
         if short is not None:

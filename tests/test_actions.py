@@ -105,9 +105,9 @@ def test_ambiguous_app_asks_to_pick(agent):
     assert agent.memory.offer is None
 
 
-def test_temp_opens_storage_sense_not_tempo(agent):
-    r = agent.ask("remove temp files")
-    assert r.pending_action.kind == "open" and r.pending_action.target == "ms-settings:storagesense"
+def test_temp_is_a_temp_clean_not_tempo(agent):
+    r = agent.ask("remove temp files")             # v1.1: Linis cleans old temp files itself (asks first)
+    assert r.pending_action.kind == "temp_clean" and r.pending_action.options["days"] is None
     assert "Tempo Music" not in r.text and r.pending_action.app is None
 
 
@@ -136,7 +136,7 @@ def test_why_after_feedback_is_answered_from_memory(agent):
     assert "programming" in r.text and r.pending_action is None
     r = agent.ask("remove temp files")
     r = agent.ask("bakit")
-    assert "Storage Sense" in r.text
+    assert "in use" in r.text and "asks you first" in r.text
 
 
 def test_why_after_model_answer_goes_to_model(ctx, conn, home):

@@ -67,6 +67,8 @@ Filename: "{app}\Linis.exe"; Description: "Open Linis now"; Flags: nowait postin
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM Linis.exe"; Flags: runhidden; RunOnceId: "StopLinis"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM linis-cli.exe"; Flags: runhidden; RunOnceId: "StopLinisCli"
+; The opt-in weekly temp clean (v1.1): remove its task if the user turned it on.
+Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /F /TN ""\Linis\Temp clean"""; Flags: runhidden; RunOnceId: "RemoveTempTask"
 
 [Code]
 procedure RemoveFromPath(Dir: string); forward;

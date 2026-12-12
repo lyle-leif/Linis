@@ -3,6 +3,8 @@
     (no flag)                open the desktop app (one window: a second launch brings it to the front)
     --tray                   the tray icon that watches Downloads (Start with Windows; off by default)
     --force-helper <job>     Force remove's admin helper (started through the Windows admin prompt)
+    --temp-helper <job>      deletes picked old files in C:\\Windows\\Temp (admin prompt; S24)
+    --auto-clean             the weekly temp clean (Task Scheduler; only if the user turned it on)
     --sandbox <folder>       run against a fake home folder
 """
 
@@ -85,6 +87,11 @@ def main(argv: list[str] | None = None) -> int:
         from linis.core import force_helper
 
         return force_helper.main([job])
+    job = _take(argv, "--temp-helper")
+    if job is not None:
+        from linis.core import temp_helper
+
+        return temp_helper.main([job])
 
     from linis.core.config import make_context
 
@@ -94,6 +101,11 @@ def main(argv: list[str] | None = None) -> int:
     except FileNotFoundError as e:
         _box(str(e))
         return 2
+
+    if "--auto-clean" in argv:
+        from linis.core import autoclean
+
+        return autoclean.run_auto(ctx)
 
     if "--tray" in argv:
         if not first_instance(TRAY_MUTEX):

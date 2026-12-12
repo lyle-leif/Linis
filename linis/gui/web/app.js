@@ -367,6 +367,12 @@
     clean: { items: null, filters: { high: true, medium: true, low: false } },
     bin: { filter: null },
     screens: { status: null, list: null, tag: null, q: '', progress: null, watching: false },
+    // Temporary files & caches (top of the Clean page). Ids only ever go back to Python.
+    temp: {
+      plan: null, loaded: false, open: false, settings: null, days: 7, dest: 'permanent',
+      sel: new Set(), restSel: true, sort: 'size', scan: null, clean: null, autoConfirm: false,
+      caches: null, cachesLoading: false, cacheSel: {}, cacheOpts: {}, cacheOpen: {}, cacheJob: null,
+    },
     chatBusy: false,
   };
 
@@ -507,6 +513,7 @@
       h('div', { class: 'card-title', text: 'Linis can clean' }),
       h('div', { class: 'big', text: size(allBytes) }),
       h('div', { class: 'conf-lines' }, confLine('high', 'proven'), confLine('medium', 'likely'), confLine('low', 'maybe')),
+      extraCleanLines(o),
       h('div', { style: { marginTop: '14px' } }, h('button', { class: 'btn small', type: 'button', onclick: () => go('clean') }, 'Review suggestions')));
 
     const tickCard = h('div', { class: 'card' },
@@ -556,6 +563,20 @@
           (o.top_folders || []).length ? foldersList : h('div', { class: 'empty', text: 'No storage report yet. Open the Storage page.' }))),
       extrasSection());
     updateScanUI();
+  }
+
+  /** "+ X GB old temp files" / "+ X GB in developer caches": they go to the Clean page section. */
+  function extraCleanLines(o) {
+    const t = o.temp || {};
+    const c = o.caches;
+    const known = !!t.from;
+    return h('div', { class: 'extra-lines' },
+      h('button', { class: 'link-btn extra-line', type: 'button', onclick: () => go('clean', { section: 'temp' }) },
+        known
+          ? [h('b', { text: `+ ${t.from === 'storage' ? '~' : ''}${size(t.old_bytes)}` }), ' old temp files']
+          : [h('b', { text: '+ old temp files' }), h('span', { class: 'muted', text: ' · scan to see' })]),
+      c && c.total ? h('button', { class: 'link-btn extra-line', type: 'button', onclick: () => go('clean', { section: 'caches' }) },
+        h('b', { text: `+ ${size(c.total)}` }), ' in developer caches') : null);
   }
 
   // Setup check (optional AI parts) + Start with Windows. Loaded after the page so Ollama checks never slow it.
@@ -671,7 +692,10 @@
             const tr = h('tr', { class: 'clickable' },
               h('td', {}, sizeBar(row.size, max, row.estimated)),
               h('td', { class: 'wrap' }, h('button', { class: 'link-btn', type: 'button', onclick: (e) => { e.stopPropagation(); openFolder(row.path); } }, icon('folder', 'folder'), row.path)),
-              h('td', { class: 'wrap muted', text: row.hint || '' }));
+              h('td', { class: 'wrap muted' }, row.hint || '',
+                /\\AppData\\Local\\Temp\\?$/i.test(row.path || '')
+                  ? h('div', { style: { marginTop: '6px' } }, h('button', { class: 'btn small', type: 'button', onclick: (e) => { e.stopPropagation(); go('clean', { section: 'temp' }); } }, 'Clean old temp files'))
+                  : null));
             tr.addEventListener('click', () => openFolder(row.path));
             return tr;
           }))))
@@ -1385,7 +1409,7 @@
   }
 
   // ================================================================== CLEAN
-  async function loadClean() {
+  async function loadClean(params = {}) {
     const root = $('#page-clean');
     if (!state.clean.items) clear(root, pageHead('h-clean', 'Clean'), spinnerLine('Loading suggestions…'));
     const [s, hist] = await Promise.all([call('suggestions', 'low'), callRaw('history')]);
@@ -1395,7 +1419,10 @@
     }
     state.clean.items = s.items || [];
     state.clean.history = hist && !hist.error ? (hist.batches || []) : [];
-    if (state.page === 'clean') renderClean();
+    if (state.page === 'clean') {
+      renderClean();
+      if (params.section) revealTemp(params.section);
+    }
     refreshBadges();
   }
 
@@ -1446,6 +1473,8 @@
     clear(root,
       pageHead('h-clean', 'Clean', 'Tick what should go. Cleaning moves files to the Recycle Bin, and Undo puts them back.',
         h('button', { class: 'btn', type: 'button', 'data-scan-btn': '', onclick: runScan }, 'Scan now')),
+      tempSection(),
+      h('h2', { class: 'tc-files-h', text: 'Your files' }),
       h('div', { class: 'card', style: { marginBottom: '16px' } },
         h('div', { class: 'row', style: { flexWrap: 'wrap' } },
           h('div', {}, h('div', { class: 'card-title', text: 'Ticked' }),
@@ -1562,6 +1591,664 @@
     const n = (r.restored || []).length, f = (r.failed || []).length;
     toast(`Restored ${plural(n, 'file')}${r.label ? ` from “${r.label}”` : ''}.` + (f ? `\n${f} couldn't be restored.` : ''), f ? 'warn' : 'ok', 8000);
     afterClean();
+  }
+
+  // ================================================================== TEMPORARY FILES & CACHES
+  /* Old temp files: the page sends item ids from the current plan and a destination word,
+   * never paths (Python re-checks every item right before deleting it). Developer caches:
+   * the page sends a tool name, option keys and model names; Python runs fixed commands. */
+  const DAY_LABEL = { 1: '1 day', 3: '3 days', 7: '7 days', 30: '30 days', 0: 'Everything not in use' };
+  const DAY_ORDER = [1, 3, 7, 30, 0];
+  const DEST_LABEL = { permanent: 'Delete permanently', recycle: 'Move to the Recycle Bin' };
+  const TEMP_SORT = { size: 'Size', age: 'Age', name: 'Name' };
+  let tempBox = null;
+
+  function driveName() { return (state.overview && state.overview.disk && state.overview.disk.drive) || 'C:'; }
+
+  /** The persistent section element (kept across Clean re-renders, so progress and ticks survive). */
+  function tempSection() {
+    if (!tempBox) tempBox = h('section', { class: 'tc-section', id: 'temp-caches', 'aria-labelledby': 'h-tc' });
+    const T = state.temp;
+    if (!T.loaded) { T.loaded = true; renderTempSection(); loadTempData(); }
+    else renderTempSection();
+    return tempBox;
+  }
+
+  async function loadTempData() {
+    const T = state.temp;
+    const [res, st, sp, cp, kp] = await Promise.all([callRaw('temp_scan_result'), callRaw('temp_settings_get'),
+      callRaw('temp_scan_progress'), callRaw('temp_clean_progress'), callRaw('caches_progress')]);
+    if (st && !st.error) {
+      T.settings = st;
+      if (DAY_ORDER.includes(st.older_days)) T.days = st.older_days;
+      if (DEST_LABEL[st.destination]) T.dest = st.destination;
+    }
+    if (res && !res.error && res.has_plan) setTempPlan(res);
+    if (T.plan) T.open = true;
+    renderTempSection();
+    if (sp && sp.running && !tsTimer) { T.scan = sp; renderTempSection(); watchTempScan(); }
+    if (cp && cp.running && !tcWatching) watchTempClean();
+    if (kp && kp.running && !ccTimer) { T.cacheJob = kp; watchCaches(); }
+  }
+
+  function setTempPlan(res) {
+    const T = state.temp;
+    const prev = T.plan;
+    T.plan = res;
+    // Everything is selected after a new scan; a refreshed list keeps the user's choices.
+    const ids = new Set((res.items || []).map(i => i.id));
+    if (!prev || prev.created_at !== res.created_at) { T.sel = ids; T.restSel = true; }
+    else T.sel = new Set([...T.sel].filter(id => ids.has(id)));
+  }
+
+  async function reloadTempPlan() {
+    const r = await callRaw('temp_scan_result');
+    if (r && !r.error) { if (r.has_plan) setTempPlan(r); else state.temp.plan = null; }
+    renderTempSection();
+  }
+
+  function revealTemp(which) {
+    const T = state.temp;
+    T.open = true;
+    renderTempSection();
+    setTimeout(() => {
+      const el = (tempBox && $(which === 'caches' ? '#caches-card' : '#temp-card', tempBox)) || tempBox;
+      if (el) el.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    }, 30);
+  }
+
+  function renderTempSection() {
+    if (!tempBox) return;
+    const T = state.temp;
+    const scanning = !!(T.scan && T.scan.running);
+    if (!T.plan && !T.open && !scanning) {
+      clear(tempBox, compactTempRow());
+      return;
+    }
+    if (!T.caches && !T.cachesLoading) loadCaches(false);
+    clear(tempBox,
+      h('div', { class: 'tc-head' },
+        h('h2', { id: 'h-tc', text: 'Temporary files & caches' }),
+        h('span', { class: 'muted small', text: 'Leftovers programs threw away, and caches your developer tools can rebuild.' })),
+      tempCard(),
+      cachesCard());
+    updateTempScanUI();
+    updateTempFoot();
+  }
+
+  function compactTempRow() {
+    const t = (state.overview && state.overview.temp) || {};
+    const known = !!t.from;
+    return h('div', { class: 'card tc-compact' },
+      h('div', { class: 'row', style: { flexWrap: 'wrap' } },
+        h('div', { style: { minWidth: 0 } },
+          h('div', { class: 'card-title', id: 'h-tc', text: 'Temporary files & caches' }),
+          h('div', {}, known && t.old_bytes
+            ? [h('b', { text: `About ${size(t.old_bytes)}` }), h('span', { class: 'muted', text: ' of old temporary files' + (t.from === 'storage' ? ' (from the storage report)' : '') })]
+            : h('span', { class: 'muted', text: 'Not scanned yet. Scanning only reads; nothing is deleted until you press Clean up.' }))),
+        h('div', { class: 'toolbar' },
+          h('button', { class: 'btn ghost', type: 'button', onclick: () => revealTemp('caches') }, 'Developer caches'),
+          h('button', { class: 'btn primary', type: 'button', onclick: () => { state.temp.open = true; startTempScan(); } }, 'Scan temp files'))));
+  }
+
+  // ---- the temp card
+  function tempCard() {
+    const T = state.temp;
+    const P = T.plan;
+    const scanning = !!(T.scan && T.scan.running);
+    const daySel = h('select', { 'aria-label': 'Which files', disabled: scanning, onchange: e => setTempPicker('older_days', Number(e.target.value)) },
+      DAY_ORDER.map(d => h('option', { value: String(d), selected: T.days === d }, d === 0 ? DAY_LABEL[d] : `Older than ${DAY_LABEL[d]}`)));
+    const destSel = h('select', { 'aria-label': 'Where they go', onchange: e => setTempPicker('destination', e.target.value) },
+      Object.entries(DEST_LABEL).map(([k, v]) => h('option', { value: k, selected: T.dest === k }, v)));
+    const controls = h('div', { class: 'tc-controls' },
+      h('label', { class: 'tc-pick' }, h('span', { text: 'Which' }), daySel),
+      h('label', { class: 'tc-pick' }, h('span', { text: 'Then' }), destSel),
+      h('button', { class: 'btn ' + (P ? '' : 'primary'), type: 'button', 'data-temp-scan-btn': '', disabled: scanning, onclick: () => startTempScan() }, P ? 'Scan again' : 'Scan'),
+      h('span', { class: 'spacer' }),
+      h('button', { class: 'btn ghost small', type: 'button', onclick: openTempSettings }, 'Settings'));
+    const kids = [
+      h('div', { class: 'row' }, h('div', { class: 'card-title', style: { margin: 0 }, text: 'Old temporary files' }),
+        P ? h('span', { class: 'muted small', title: dateText(P.created_at), text: (P.earlier ? 'From an earlier scan, ' : 'Scanned ') + ago(P.created_at) }) : null),
+      controls,
+      T.days === 0 ? h('div', { class: 'note amber', style: { marginTop: '10px' } }, 'Everything not in use: brand-new files too, if no program has them open. Programs may need to download or rebuild some of them.') : null,
+      P && P.days !== T.days && !scanning ? h('div', { class: 'note', style: { marginTop: '10px' } }, `The list below is for ${P.days === 0 ? 'everything not in use' : 'files older than ' + DAY_LABEL[P.days]}. Scan again to use the new age.`) : null,
+      h('div', { class: 'tc-progress', 'data-temp-progress': '', hidden: true }),
+    ];
+    if (!P) {
+      kids.push(h('div', { class: 'empty', style: { padding: '22px 10px 8px' }, text: scanning ? 'Looking through your Temp folder… It only reads; nothing is changed.' : 'Scan to see what can go. Scanning only reads.' }));
+      return h('div', { class: 'card tc-card', id: 'temp-card' }, kids);
+    }
+    const t = P.totals || {};
+    const dayWord = P.days === 0 ? null : `newer than ${DAY_LABEL[P.days]}`;
+    kids.push(h('div', { class: 'tc-totals' },
+      h('span', {}, h('b', { text: size(t.old_bytes) }), ' can go'),
+      dayWord ? h('span', {}, h('b', { text: size(t.new_bytes) }), ' ' + dayWord) : null,
+      h('span', {}, h('b', { text: size(t.in_use_bytes) }), ' in use'),
+      h('span', {}, h('b', { text: size(t.never_bytes) }), ' in Never')));
+    if ((P.sources || []).length) kids.push(sourcesStrip(P.sources));
+    if (!(P.items || []).length) {
+      kids.push(h('div', { class: 'empty', style: { padding: '18px 10px 6px' }, text: 'Nothing old enough to go. Pick a shorter age and scan again.' }));
+    } else {
+      kids.push(tempListTools(P), tempTable(P));
+      if (P.more) {
+        const box = h('input', { type: 'checkbox', checked: T.restSel, onchange: e => { T.restSel = e.target.checked; updateTempFoot(); } });
+        kids.push(h('label', { class: 'tc-rest' }, box,
+          h('span', {}, `…and ${plural(P.more, 'smaller item')} (${size(P.more_bytes)}), not listed`)));
+      }
+      kids.push(tempFoot());
+    }
+    if ((P.in_use || []).length) {
+      kids.push(h('details', { class: 'tc-inuse' },
+        h('summary', {}, `In use: left alone (${size(t.in_use_bytes)})`),
+        h('ul', { class: 'plist' }, P.in_use.map(u => h('li', {},
+          h('span', { class: 'path', text: u.name }), h('span', { class: 'num', text: size(u.size) }),
+          u.why ? h('span', { class: 'why', text: u.why }) : null)))));
+    }
+    return h('div', { class: 'card tc-card', id: 'temp-card' }, kids);
+  }
+
+  async function setTempPicker(key, value) {
+    const T = state.temp;
+    if (key === 'older_days') T.days = value; else T.dest = value;
+    renderTempSection();
+    const r = await call('temp_settings_set', key, value);   // remembered (the weekly clean uses them too)
+    if (r) T.settings = r;
+  }
+
+  function sourcesStrip(sources) {
+    const max = Math.max(1, ...sources.map(s => s.old_bytes || 0));
+    return h('div', { class: 'src-wrap' },
+      h('div', { class: 'sub-h', text: 'Biggest sources' }),
+      h('ul', { class: 'src-strip', 'aria-label': 'Biggest sources' },
+        sources.map(s => h('li', { class: 'src' },
+          h('div', { class: 'src-name' }, h('span', { class: 'name', text: s.name, title: s.name }),
+            h('span', { class: 'muted', text: s.owner || 'Unknown program' })),
+          h('div', { class: 'bar', 'aria-hidden': 'true' }, h('span', { style: { width: Math.max(1, (s.old_bytes / max) * 100) + '%' } })),
+          h('span', { class: 'num', text: size(s.old_bytes) })))));
+  }
+
+  function tempListTools(P) {
+    const T = state.temp;
+    return h('div', { class: 'toolbar tc-listtools' },
+      h('button', { class: 'btn small', type: 'button', onclick: () => { T.sel = new Set(P.items.map(i => i.id)); T.restSel = true; renderTempSection(); } }, 'Select all'),
+      h('button', { class: 'btn small', type: 'button', onclick: () => { T.sel = new Set(); T.restSel = false; renderTempSection(); } }, 'Select none'),
+      h('span', { class: 'spacer' }),
+      h('span', { class: 'muted small', text: 'Sort by' }),
+      h('div', { class: 'chips', role: 'group', 'aria-label': 'Sort by' }, Object.entries(TEMP_SORT).map(([k, v]) =>
+        h('button', { class: 'chip', type: 'button', 'aria-pressed': String(T.sort === k), onclick: () => { T.sort = k; renderTempSection(); } }, v))));
+  }
+
+  function sortedTempItems(P) {
+    const list = (P.items || []).slice();
+    const s = state.temp.sort;
+    if (s === 'age') list.sort((a, b) => (a.newest || 0) - (b.newest || 0));
+    else if (s === 'name') list.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true }));
+    else list.sort((a, b) => b.size - a.size);
+    return list;
+  }
+
+  function tempTable(P) {
+    const T = state.temp;
+    const roots = P.roots || [];
+    const head = h('input', { type: 'checkbox', 'aria-label': 'Select all listed', 'data-temp-all': '',
+      onchange: e => {
+        T.sel = e.target.checked ? new Set(P.items.map(i => i.id)) : new Set();
+        $$('[data-temp-id]', tempBox).forEach(b => { b.checked = e.target.checked; });
+        updateTempFoot();
+      } });
+    const rows = sortedTempItems(P).map(it => {
+      const box = h('input', { type: 'checkbox', checked: T.sel.has(it.id), 'data-temp-id': String(it.id), 'aria-label': `Select ${it.name}`,
+        onchange: e => { if (e.target.checked) T.sel.add(it.id); else T.sel.delete(it.id); updateTempFoot(); } });
+      const where = it.root > 0 && roots[it.root] ? 'Windows\\Temp › ' : '';
+      return h('tr', {},
+        h('td', { style: { width: '34px' } }, box),
+        h('td', { class: 'wrap' }, h('div', { class: 'tc-name' }, icon(it.is_dir ? 'folder' : 'file', it.is_dir ? 'folder' : ''), h('span', { text: where + it.name })),
+          it.owner ? h('span', { class: 'sub', text: it.owner }) : null),
+        h('td', { class: 'num', text: size(it.size) }),
+        h('td', { class: 'nowrap muted', text: ago(it.newest), title: dateText(it.newest) }),
+        h('td', { class: 'num muted', text: Number(it.files || 0).toLocaleString() }),
+        h('td', { style: { width: '1%' } }, h('button', { class: 'btn ghost small', type: 'button', title: `Never touch the folder ${it.top}`, 'aria-label': `Never touch ${it.top}`, onclick: () => neverTouch(it) }, 'Never touch')));
+    });
+    return h('div', { class: 'table-wrap tc-table' }, h('table', {},
+      h('thead', {}, h('tr', {}, h('th', {}, head), h('th', { text: 'Item (inside Temp)' }), h('th', { class: 'num', text: 'Size' }),
+        h('th', { text: 'Last changed' }), h('th', { class: 'num', text: 'Files' }), h('th', {}, h('span', { class: 'sr-only', text: 'Never touch' })))),
+      h('tbody', {}, rows)));
+  }
+
+  function tempSelection() {
+    const T = state.temp, P = T.plan;
+    if (!P) return { ids: [], bytes: 0, count: 0 };
+    const picked = (P.items || []).filter(i => T.sel.has(i.id));
+    const ids = picked.map(i => i.id);
+    let bytes = sum(picked);
+    if (T.restSel && P.more) { ids.push(...(P.more_ids || [])); bytes += P.more_bytes || 0; }
+    return { ids, bytes, count: ids.length };
+  }
+
+  function tempFoot() {
+    return h('div', { class: 'tc-foot', 'data-temp-foot': '' },
+      h('span', { class: 'tc-sel', 'data-temp-sel': '' }),
+      h('button', { class: 'btn danger', type: 'button', 'data-temp-clean': '', onclick: () => openTempConfirm() }, 'Clean up…'));
+  }
+
+  function updateTempFoot() {
+    if (!tempBox) return;
+    const T = state.temp, P = T.plan;
+    const s = tempSelection();
+    const busy = !!(T.clean && T.clean.running) || !!(T.scan && T.scan.running);
+    const lab = $('[data-temp-sel]', tempBox);
+    if (lab) clear(lab, h('b', { text: `${s.count.toLocaleString()} selected` }), h('span', { class: 'muted', text: ' · ' }), h('b', { text: size(s.bytes) }),
+      h('span', { class: 'muted', text: T.dest === 'recycle' ? ' → Recycle Bin' : ' → deleted permanently' }));
+    const btn = $('[data-temp-clean]', tempBox);
+    if (btn) btn.disabled = !s.count || busy;
+    const all = $('[data-temp-all]', tempBox);
+    if (all && P) {
+      const n = (P.items || []).filter(i => T.sel.has(i.id)).length;
+      all.checked = n > 0 && n === P.items.length;
+      all.indeterminate = n > 0 && n < P.items.length;
+    }
+  }
+
+  // ---- scan
+  let tsTimer = null, tsBusy = false;
+  async function startTempScan() {
+    const T = state.temp;
+    if (T.scan && T.scan.running) return;
+    T.open = true;
+    const r = await call('temp_scan_start', T.days, null);
+    if (!r) { T.autoConfirm = false; renderTempSection(); return; }
+    T.scan = { running: true, i: 0, n: 0, current_name: '' };
+    renderTempSection();
+    watchTempScan();
+  }
+
+  function watchTempScan() {
+    if (!tsTimer) tsTimer = setInterval(pollTempScan, 600);
+    pollTempScan();
+  }
+
+  async function pollTempScan() {
+    if (tsBusy) return;
+    tsBusy = true;
+    const p = await callRaw('temp_scan_progress');
+    tsBusy = false;
+    if (!p || p.error) return;
+    const T = state.temp;
+    T.scan = p;
+    updateTempScanUI();
+    if (p.running) return;
+    clearInterval(tsTimer);
+    tsTimer = null;
+    if (p.error) toast(String(p.error), 'error');
+    else if (p.cancelled) toast('Scan stopped. The list shows the last full scan.', 'warn');
+    await reloadTempPlan();
+    state.overview = null;
+    refreshBadges();
+    if (T.autoConfirm) {
+      T.autoConfirm = false;
+      if (!p.error && !p.cancelled && T.plan && (T.plan.items || []).length) {
+        T.sel = new Set(T.plan.items.map(i => i.id)); T.restSel = true;
+        renderTempSection();
+        openTempConfirm();
+      } else if (!p.error && !p.cancelled) toast('Nothing old enough to go.', 'info');
+    }
+  }
+
+  function updateTempScanUI() {
+    if (!tempBox) return;
+    const T = state.temp;
+    const p = T.scan;
+    const running = !!(p && p.running);
+    $$('[data-temp-scan-btn]', tempBox).forEach(b => {
+      b.disabled = running;
+      clear(b, running ? [h('span', { class: 'spinner', 'aria-hidden': 'true' }), 'Scanning…'] : [T.plan ? 'Scan again' : 'Scan']);
+    });
+    const box = $('[data-temp-progress]', tempBox);
+    if (!box) return;
+    if (!running) { clear(box); box.hidden = true; return; }
+    box.hidden = false;
+    progressInto(box, p, 'Temp scan', p.n ? `${p.i.toLocaleString()} of ${p.n.toLocaleString()}` + (p.current_name ? ` · ${p.current_name}` : '') : 'Starting…',
+      async () => { const r = await call('temp_scan_cancel'); if (r && r.running) toast('Stopping the scan…', 'info', 2500); });
+    updateTempFoot();
+  }
+
+  /** A progress bar + text + Cancel inside `box` (built once, then updated in place). */
+  function progressInto(box, p, label, text, onCancel) {
+    let bar = $('.progress', box);
+    if (!bar) {
+      bar = h('div', { class: 'progress', role: 'progressbar', 'aria-label': label, 'aria-valuemin': '0', 'aria-valuemax': '100' }, h('span'));
+      clear(box, bar, h('div', { class: 'row' }, h('span', { class: 'progress-text' }),
+        onCancel ? h('button', { class: 'btn small', type: 'button', onclick: onCancel }, 'Cancel') : null));
+    }
+    const pct = p.n ? Math.min(100, (p.i / p.n) * 100) : 0;
+    bar.setAttribute('aria-valuenow', pct.toFixed(0));
+    bar.setAttribute('aria-valuetext', text);
+    bar.classList.toggle('indeterminate', !p.n);
+    $('span', bar).style.width = (p.n ? pct : 100) + '%';
+    $('.progress-text', box).textContent = text;
+  }
+
+  // ---- clean
+  async function openTempConfirm() {
+    const T = state.temp;
+    if (T.clean && T.clean.running) return;
+    const s = tempSelection();
+    if (!s.count) { toast('Select at least one item to clean.', 'warn'); return; }
+    const perm = T.dest !== 'recycle';
+    const X = size(s.bytes);
+    const extra = h('p', { class: 'muted small', text: `${plural(s.count, 'item')} from your Temp folder${(T.plan.roots || []).length > 1 ? 's' : ''}. Each one is checked again right before it goes.` });
+    const ok = await confirmDialog(perm ? {
+      title: `Delete ${X} of old temporary files permanently?`,
+      message: 'Programs threw these away. They don\'t go to the Recycle Bin and can\'t be undone. Files in use are skipped.',
+      ok: `Delete ${X}`, danger: true, extra,
+    } : {
+      title: `Move ${X} of old temporary files to the Recycle Bin?`,
+      message: 'You can restore them with Undo until the bin is emptied. Space comes back only after emptying.',
+      ok: `Move ${X}`, extra,
+    });
+    if (!ok) return;
+    const r = await call('temp_clean_start', s.ids, T.dest);
+    if (!r) return;
+    T.clean = { running: true, i: 0, n: r.items || s.count };
+    updateTempFoot();
+    watchTempClean();
+  }
+
+  let tcWatching = false;
+  function watchTempClean() {
+    if (tcWatching) return;
+    tcWatching = true;
+    const T = state.temp;
+    const m = openModal({ title: T.dest === 'recycle' ? 'Moving old temporary files…' : 'Deleting old temporary files…' });
+    const box = h('div', { class: 'tc-progress' });
+    m.set(h('p', { class: 'muted', text: 'Each item is checked again right before it goes. Files in use are skipped.' }), box);
+    m.buttons([]);
+    m.setBusy(true);
+    let asked = false, polling = false, timer = null;
+    const tick = async () => {
+      if (polling) return;
+      polling = true;
+      const p = await callRaw('temp_clean_progress');
+      if (!p || p.error) { polling = false; return; }
+      T.clean = p;
+      progressInto(box, p, 'Cleaning', p.n ? `${p.i.toLocaleString()} of ${p.n.toLocaleString()}` + (p.current_name ? ` · ${p.current_name}` : '') : 'Checking…',
+        async () => { await call('temp_clean_cancel'); toast('Stopping after the current file…', 'info', 2500); });
+      if (p.overflow && !asked) {
+        asked = true;
+        const yes = await confirmDialog({
+          title: `${size(p.overflow)} doesn't fit in the Recycle Bin. Delete that part permanently?`,
+          message: 'The rest still goes to the Recycle Bin. What is deleted permanently can\'t be restored. If you say no, nothing is deleted.',
+          ok: `Delete ${size(p.overflow)} permanently`, cancel: 'No, keep it all', danger: true,
+        });
+        await callRaw('temp_overflow_answer', yes);
+      } else if (!p.overflow) asked = false;
+      polling = false;
+      if (p.running) return;
+      clearInterval(timer);
+      tcWatching = false;
+      m.setBusy(false);
+      m.close();
+      finishTempClean(p);
+    };
+    timer = setInterval(tick, 500);
+    tick();
+  }
+
+  function finishTempClean(p) {
+    const T = state.temp;
+    T.clean = null;
+    if (p.error) toast(String(p.error), 'error');
+    const r = p.result;
+    if (r) {
+      const drive = driveName();
+      let msg;
+      if (r.declined) msg = 'Nothing was deleted.';
+      else if (r.bytes_freed > 0) msg = `Freed ${size(r.bytes_freed)}` + (r.free_after ? ` (${drive} now ${size(r.free_after)} free).` : '.');
+      else msg = r.message || 'Done.';
+      if (r.recycled && !r.declined) msg += `\n${plural(r.recycled, 'item')} went to the Recycle Bin. Space comes back after emptying it.`;
+      const extra = [];
+      if (r.locked_files) extra.push(`${plural(r.locked_files, 'file')} in use were left`);
+      if (r.skipped_count) extra.push(`${plural(r.skipped_count, 'item')} skipped`);
+      if (r.cancelled) extra.push('stopped early');
+      if (extra.length) msg += '\n' + extra.join(' · ') + '.';
+      const why = (r.skipped || []).slice(0, 3).map(s => `${s.name}: ${s.why}`);
+      if (why.length && !r.declined) msg += '\n' + why.join('\n');
+      toast(msg, r.declined || r.cancelled || r.skipped_count ? 'warn' : 'ok', 11000);
+    }
+    state.overview = null;
+    refreshBadges();
+    reloadTempPlan();
+    if (state.page === 'clean') loadClean();
+    else if (state.page === 'overview') loadOverview();
+  }
+
+  // ---- never touch + settings
+  async function neverTouch(it) {
+    const ok = await confirmDialog({
+      title: `Never touch “${it.top}”?`,
+      message: `Linis will leave the folder ${it.top} in Temp alone from now on: in every scan and in the weekly clean. You can take it off the list in Settings.`,
+      ok: 'Never touch it',
+    });
+    if (!ok) return;
+    const r = await call('temp_never_add', it.id);
+    if (!r) return;
+    toast(`${r.name} is on the Never touch list. ${size(r.bytes)} came off the list below.`, 'ok');
+    await reloadTempPlan();
+  }
+
+  async function openTempSettings() {
+    const m = openModal({ title: 'Temporary files settings' });
+    m.set(spinnerLine('Loading…'));
+    m.buttons([{ label: 'Close', kind: 'primary', onClick: () => m.close() }]);
+    const s0 = await call('temp_settings_get');
+    if (!s0) { m.close(); return; }
+    state.temp.settings = s0;
+    const fill = (s) => {
+      const sw = (id, on, title, sub, onChange) => {
+        const input = h('input', { type: 'checkbox', id, role: 'switch', checked: !!on, 'aria-checked': String(!!on) });
+        input.onchange = async () => {
+          input.disabled = true;
+          const r = await onChange(input.checked);
+          input.disabled = false;
+          if (!r) { input.checked = !input.checked; return; }
+          state.temp.settings = r;
+          fill(r);
+        };
+        return h('label', { class: 'switch-row tc-switch', for: id },
+          h('span', {}, h('b', { text: title }), h('span', { class: 'sub', style: { display: 'block' }, text: sub })),
+          h('span', { class: 'switch' }, input, h('span', { class: 'knob', 'aria-hidden': 'true' })));
+      };
+      m.set(
+        sw('tc-win', s.windows, `Clean ${s.windows_temp || 'C:\\Windows\\Temp'} too`,
+          'Windows shows its admin prompt each time. If you say no there, that part is skipped. Scan again after changing this.',
+          on => call('temp_settings_set', 'windows', on)),
+        sw('tc-auto', s.auto === 'weekly', 'Weekly auto-clean',
+          'Runs on Sundays with your saved age, destination and Never list. It never uses "everything not in use" and never touches Windows\\Temp. It skips itself when C: is nearly full or another cleanup is running. Turning it off removes the task.',
+          async on => {
+            const r = await call('temp_settings_set', 'auto', on ? 'weekly' : 'off');
+            if (r) toast(on ? 'Weekly temp clean is on. It runs on Sundays.' : 'Weekly temp clean is off. The task was removed.', 'ok');
+            return r;
+          }),
+        s.auto === 'weekly' ? h('div', { class: 'note', style: { marginTop: '8px' } },
+          `The weekly clean uses: ${s.older_days ? 'older than ' + DAY_LABEL[s.older_days] : 'older than 7 days'}, ${s.destination === 'recycle' ? 'to the Recycle Bin' : 'deleted permanently'}.`) : null,
+        h('div', { class: 'sub-h', text: 'Never touch' }),
+        (s.never || []).length
+          ? h('ul', { class: 'plist' }, s.never.map((p, i) => h('li', {},
+            h('span', { class: 'path', text: p }),
+            h('button', { class: 'btn ghost small', type: 'button', 'aria-label': `Remove ${p} from Never touch`, onclick: async () => {
+              const r = await call('temp_never_remove', i);
+              if (r) { state.temp.settings = r; fill(r); toast('Removed from Never touch. Scan again to see it.', 'ok'); }
+            } }, 'Remove'))))
+          : h('div', { class: 'note', text: 'Nothing yet. Use "Never touch" on a row to keep a folder out of every clean.' }));
+    };
+    fill(s0);
+  }
+
+  // ---- developer caches
+  let ccTimer = null, ccBusy = false, ccAsked = false;
+  async function loadCaches(refresh) {
+    const T = state.temp;
+    if (T.cachesLoading) return;
+    T.cachesLoading = true;
+    renderCachesCard();
+    const r = await call('caches_list', !!refresh);
+    T.cachesLoading = false;
+    if (r) T.caches = r;
+    renderCachesCard();
+  }
+
+  function cachesCard() {
+    return h('div', { class: 'card tc-card', id: 'caches-card' }, cachesCardKids());
+  }
+
+  function renderCachesCard() {
+    const card = tempBox && $('#caches-card', tempBox);
+    if (card) clear(card, cachesCardKids());
+  }
+
+  function cachesCardKids() {
+    const T = state.temp;
+    const C = T.caches;
+    const job = T.cacheJob && T.cacheJob.running ? T.cacheJob : null;
+    const head = h('div', { class: 'row' },
+      h('div', { class: 'card-title', style: { margin: 0 }, text: 'Developer caches' }),
+      h('div', { class: 'toolbar' },
+        C ? h('span', { class: 'muted small', text: `${size(C.total)} in total` }) : null,
+        h('button', { class: 'btn ghost small', type: 'button', disabled: T.cachesLoading || !!job, onclick: () => loadCaches(true) }, 'Measure again')));
+    if (!C) return [head, T.cachesLoading ? spinnerLine('Asking your developer tools how big their caches are…') : h('div', { class: 'note', style: { marginTop: '10px' }, text: 'Couldn\'t read the caches.' })];
+    const rows = (C.caches || []).slice().sort((a, b) => (Number(b.available) - Number(a.available)) || (b.size - a.size));
+    return [head,
+      h('p', { class: 'muted small', style: { margin: '6px 0 10px' }, text: 'Each tool clears its own cache with its own command. Programs download what they need again.' }),
+      h('ul', { class: 'cache-list' }, rows.map(c => cacheRow(c, job)))];
+  }
+
+  function cacheRow(c, job) {
+    const T = state.temp;
+    const mine = !!(job && job.tool === c.tool);
+    const hasItems = Array.isArray(c.items);
+    const clearable = c.available && (!!c.command || (hasItems && c.items.length > 0));
+    const sel = T.cacheSel[c.tool] || (T.cacheSel[c.tool] = new Set());
+    let action;
+    if (!c.available) action = h('button', { class: 'btn small', type: 'button', disabled: true, title: 'Not installed' }, 'Clear…');
+    else if (mine) action = h('span', { class: 'cache-busy', role: 'status' }, h('span', { class: 'spinner', 'aria-hidden': 'true' }), 'Clearing…');
+    else if (!clearable) action = h('span', { class: 'muted small', text: c.hint ? 'See the note' : '—' });
+    else action = h('button', { class: 'btn small', type: 'button', disabled: !!job || (hasItems && !sel.size), 'data-cache-clear': c.tool,
+      'aria-label': hasItems ? `Remove the selected ${c.label}` : `Clear the ${c.label}`, onclick: () => cacheClearFlow(c.tool) }, hasItems ? 'Remove selected…' : 'Clear…');
+    const details = [];
+    if (c.available && hasItems && c.items.length) {
+      const open = !!T.cacheOpen[c.tool];
+      details.push(h('button', { class: 'link-btn small cache-toggle', type: 'button', 'aria-expanded': String(open), onclick: () => { T.cacheOpen[c.tool] = !open; renderCachesCard(); } },
+        `${open ? '▾' : '▸'} ${plural(c.items.length, 'model')}${sel.size ? ` · ${sel.size} selected` : ''}`));
+      if (open) details.push(h('ul', { class: 'cache-models' }, c.items.map(it => h('li', {},
+        h('label', {}, h('input', { type: 'checkbox', checked: sel.has(it.name), disabled: !!job, onchange: e => { if (e.target.checked) sel.add(it.name); else sel.delete(it.name); renderCachesCard(); } }),
+          h('span', { class: 'mono', text: it.name }), it.detail ? h('span', { class: 'muted small', text: it.detail }) : null),
+        h('span', { class: 'num', text: size(it.size) })))));
+    }
+    if (c.available) {
+      const opts = T.cacheOpts[c.tool] || (T.cacheOpts[c.tool] = {});
+      for (const [k, label] of Object.entries(c.options || {})) {
+        details.push(h('label', { class: 'cache-opt' }, h('input', { type: 'checkbox', checked: !!opts[k], disabled: !!job, onchange: e => { opts[k] = e.target.checked; } }), h('span', { text: label })));
+      }
+    }
+    if (c.hint && c.available) details.push(h('div', { class: 'cache-hint', text: c.hint }));
+    return h('li', { class: 'cache-row' + (c.available ? '' : ' off') + (mine ? ' busy' : '') },
+      h('div', { class: 'cache-main' },
+        h('div', {}, h('b', { text: c.label }), !c.available ? h('span', { class: 'muted small', text: '  not installed' }) : c.note ? h('span', { class: 'muted small', text: '  ' + c.note }) : null),
+        c.path ? h('div', { class: 'path', text: c.path }) : null,
+        details),
+      h('span', { class: 'num cache-size', text: c.available ? size(c.size) : '—' }),
+      h('div', { class: 'cache-act' }, action));
+  }
+
+  async function cacheClearFlow(tool) {
+    const T = state.temp;
+    if (!T.caches) await loadCaches(false);
+    const c = ((T.caches && T.caches.caches) || []).find(x => x.tool === tool);
+    if (!c) { toast(`Linis doesn't know a cache called “${tool}”.`, 'warn'); return; }
+    if (!c.available) { toast(`${c.label} isn't installed on this laptop.`, 'warn'); return; }
+    if (T.cacheJob && T.cacheJob.running) { toast('A cache is being cleared. Wait for it to finish.', 'warn'); return; }
+    const hasItems = Array.isArray(c.items);
+    const items = hasItems ? Array.from(T.cacheSel[tool] || []) : null;
+    if (hasItems && !items.length) { T.cacheOpen[tool] = true; renderCachesCard(); toast('Tick the models to remove first.', 'info'); return; }
+    const opts = {};
+    for (const [k, v] of Object.entries(T.cacheOpts[tool] || {})) if (v) opts[k] = true;
+    const cmd = await call('caches_commands', tool, opts, items);
+    if (!cmd) return;
+    const cmds = cmd.commands || [];
+    const extra = h('div', {},
+      hasItems ? h('ul', { class: 'plist', style: { marginBottom: '10px' } }, (cmd.items || []).map(i => h('li', {}, h('span', { class: 'mono', text: i.name }), h('span', { class: 'num', text: size(i.size) })))) : null,
+      cmds.length
+        ? [h('div', { class: 'sub-h', style: { marginTop: '4px' }, text: cmds.length > 1 ? 'Linis runs these commands' : 'Linis runs this command' }),
+          h('div', { class: 'cmd-list' }, cmds.map(x => h('code', { text: x })))]
+        : h('div', { class: 'note', text: 'Linis deletes the selected model folders inside the Hugging Face hub folder itself: to the Recycle Bin if they fit, otherwise it asks before deleting them for good.' }),
+      c.hint ? h('p', { class: 'muted small', style: { marginTop: '10px' }, text: c.hint }) : null);
+    const ok = await confirmDialog(hasItems ? {
+      title: `Remove ${plural(items.length, 'model')} (${size(cmd.bytes)})?`,
+      message: items.length === 1 ? 'It is deleted from this laptop. You can download it again later.' : 'They are deleted from this laptop. You can download them again later.',
+      ok: `Remove ${plural(items.length, 'model')}`, danger: true, extra,
+    } : {
+      title: `Clear the ${c.label}${/cache/i.test(c.label) ? '' : ' cache'} (${size(cmd.bytes)})?`,
+      message: 'The tool deletes its own downloaded copies. Your projects are not touched; the next install downloads what it needs again.',
+      ok: 'Clear cache', danger: true, extra,
+    });
+    if (!ok) return;
+    const r = await call('caches_clear', tool, opts, items);
+    if (!r) return;
+    T.cacheJob = { running: true, tool };
+    renderCachesCard();
+    watchCaches();
+  }
+
+  function watchCaches() {
+    if (!ccTimer) ccTimer = setInterval(pollCaches, 600);
+    pollCaches();
+  }
+
+  async function pollCaches() {
+    if (ccBusy) return;
+    ccBusy = true;
+    const p = await callRaw('caches_progress');
+    if (!p || p.error) { ccBusy = false; return; }
+    const T = state.temp;
+    T.cacheJob = p;
+    if (p.overflow && !ccAsked) {
+      ccAsked = true;
+      const yes = await confirmDialog({
+        title: `${size(p.overflow)} doesn't fit in the Recycle Bin. Delete the selected models permanently?`,
+        message: 'They can\'t be restored, but you can download them again. If you say no, nothing is deleted.',
+        ok: `Delete ${size(p.overflow)} permanently`, cancel: 'No, keep them', danger: true,
+      });
+      await callRaw('caches_overflow_answer', yes);
+    } else if (!p.overflow) ccAsked = false;
+    ccBusy = false;
+    if (p.running) return;
+    clearInterval(ccTimer);
+    ccTimer = null;
+    T.cacheJob = null;
+    if (p.error) toast(String(p.error), 'error');
+    const r = p.result;
+    if (r) {
+      toast((r.message || (r.ok ? 'Done.' : 'It didn\'t work.')) + (r.bytes_freed ? `\nFreed ${size(r.bytes_freed)}.` : ''),
+        r.ok ? (r.partial ? 'warn' : 'ok') : 'error', 9000);
+      if (r.tool && T.cacheSel[r.tool]) T.cacheSel[r.tool].clear();
+    }
+    state.overview = null;
+    loadCaches(true);
+  }
+
+  /** From the assistant: open the Clear confirm for one tool, with its models / options pre-ticked. */
+  async function pendingCacheClear(o) {
+    const T = state.temp;
+    const tool = (o.tools || [])[0];
+    if (!tool) { revealTemp('caches'); return; }
+    go('clean', { section: 'caches' });
+    if (!T.caches) await loadCaches(false);
+    const c = ((T.caches && T.caches.caches) || []).find(x => x.tool === tool);
+    if (c && Array.isArray(c.items)) { T.cacheSel[tool] = new Set((o.models || []).filter(m => c.items.some(i => i.name === m))); T.cacheOpen[tool] = true; }
+    if (c && o.docker_all) { T.cacheOpts[tool] = Object.fromEntries(Object.keys(c.options || {}).map(k => [k, true])); }
+    renderCachesCard();
+    revealTemp('caches');
+    cacheClearFlow(tool);
   }
 
   // ================================================================== SCREENSHOTS
@@ -2050,6 +2737,7 @@
     remove_app: 'Open removal wizard…', clear_cache: 'Clear cache…', force_remove: 'Review force remove…', open: 'Open…', scan: 'Scan…', quick: 'Tick proven files…',
     clean: 'Review and clean…', undo: 'Undo…', empty_leftovers: 'Go to Recycle Bin',
     screens_analyze: 'Analyze screenshots…', screens_browse: 'Show suggested screenshots',
+    temp_clean: 'Review old temp files…', cache_clear: 'Review cache clear…',
   };
 
   function actionCard(pa) {
@@ -2103,6 +2791,22 @@
       case 'screens_browse':
         state.screens.tag = 'suggested';
         go('screens');
+        break;
+      case 'temp_clean': {
+        // Scan with the options the assistant understood, then show the confirm with
+        // everything selected. Nothing is deleted until the user presses the red button.
+        const o = pa.options || {};
+        const T = state.temp;
+        if (o.days !== undefined && o.days !== null && DAY_LABEL[Number(o.days)]) T.days = Number(o.days);
+        if (DEST_LABEL[o.destination]) T.dest = o.destination;
+        T.open = true;
+        T.autoConfirm = true;
+        go('clean', { section: 'temp' });
+        startTempScan();
+        break;
+      }
+      case 'cache_clear':
+        pendingCacheClear(pa.options || {});
         break;
       default:
         toast(`Linis doesn't know how to do “${pa.kind}” from here.`, 'warn');

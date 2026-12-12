@@ -6,13 +6,14 @@ core functions the CLI uses (protection, still installed, running programs,
 Recycle Bin capacity, typed ``delete`` for anything permanent).
 
 All calls run on ONE worker thread, so the SQLite connection and the assistant are
-only ever used from that thread. The one exception is the Screenshot Analyzer: it
-takes minutes, so it runs on its own thread with its own connection, and the page
-polls ``screens_progress``.
+only ever used from that thread. The exceptions are the long jobs: the Screenshot
+Analyzer, the temp-file scan and clean, and clearing a developer cache. Each runs on
+its own thread with its own connection, and the page polls ``*_progress``.
 """
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import shutil
@@ -33,6 +34,11 @@ THUMBS_MAX = 300          # thumbnails made per screens_list call (the rest show
 SCREEN_PSEUDO_TAGS = ("suggested", "kept")
 OPEN_OK_PREFIX = ("ms-settings:",)
 OPEN_OK_EXACT = {"shell:RecycleBinFolder"}
+TEMP_PAGE_ROWS = 500      # temp items sent to the page (biggest first); the rest are counted, ids stay stable
+TEMP_SOURCES = 12
+TEMP_IN_USE = 20
+ASK_TIMEOUT = 600         # seconds a job waits for the user's yes/no (then: no)
+CACHES_TTL = 60           # seconds caches_list keeps its answer
 
 
 class GuiError(Exception):
@@ -43,11 +49,61 @@ def _f(path: str | os.PathLike[str]) -> str:
     return str(path)
 
 
+def _yes(v) -> bool:
+    """Only a real true (or the string "true") counts as yes."""
+    return v is True or str(v).strip().lower() == "true"
+
+
+def _accepts(fn: Callable, kwargs: dict) -> dict:
+    """The subset of ``kwargs`` that ``fn`` takes (test fakes are passed to plan and execute)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return dict(kwargs)
+    if any(p.kind is p.VAR_KEYWORD for p in params.values()):
+        return dict(kwargs)
+    return {k: v for k, v in kwargs.items() if k in params}
+
+
+class _Ask:
+    """A worker thread asks the page a yes/no question and waits (no answer in time = no)."""
+
+    def __init__(self) -> None:
+        self._ev = threading.Event()
+        self._answer = False
+        self.pending: int | None = None      # bytes asked about, while waiting
+
+    def ask(self, nbytes: int, set_progress: Callable[..., None], cancelled: Callable[[], bool]) -> bool:
+        if cancelled():
+            return False
+        self._answer = False
+        self._ev.clear()
+        self.pending = int(nbytes or 0)
+        set_progress(overflow=self.pending)
+        try:
+            self._ev.wait(ASK_TIMEOUT)
+            return bool(self._answer) and not cancelled()
+        finally:
+            self.pending = None
+            set_progress(overflow=None)
+
+    def answer(self, yes: bool) -> bool:
+        if self.pending is None:
+            return False
+        self._answer = bool(yes)
+        self._ev.set()
+        return True
+
+    def release(self) -> None:          # cancel / close: whoever waits gets "no"
+        self._answer = False
+        self._ev.set()
+
+
 class Api:
     def __init__(self, ctx: Context, *, opener: Callable[[str], None] | None = None,
                  uninstall_kwargs: dict | None = None, force_kwargs: dict | None = None,
                  screens_kwargs: dict | None = None, setup_kwargs: dict | None = None,
-                 startup_reg=None) -> None:
+                 startup_reg=None, temp_kwargs: dict | None = None, caches_kwargs: dict | None = None) -> None:
         self._setup_kwargs = dict(setup_kwargs or {})
         self._startup_reg = startup_reg
         self._ctx = ctx
@@ -63,6 +119,26 @@ class Api:
         self._sc_cancel = threading.Event()
         self._sc_thread: threading.Thread | None = None
         self._sc = self._sc_blank()
+        # Old temp files: scan and clean each on their own thread; the plan is kept in memory.
+        self._temp_kwargs = dict(temp_kwargs or {})    # tests: inuse=fake InUse, now=..., elevate=...
+        self._t_lock = threading.Lock()
+        self._t_plan = None                            # temp_clean.TempPlan of the last scan
+        self._t_plan_earlier = False                   # loaded from disk (an earlier session)
+        self._ts_cancel = threading.Event()
+        self._ts_thread: threading.Thread | None = None
+        self._ts = self._ts_blank()
+        self._tc_cancel = threading.Event()
+        self._tc_thread: threading.Thread | None = None
+        self._tc = self._tc_blank()
+        self._tc_ask = _Ask()
+        # Developer caches: find() is cached for a minute; one clear at a time on its own thread.
+        self._caches_kwargs = dict(caches_kwargs or {})  # tests: runner / which for dev_caches
+        self._cl_lock = threading.Lock()                 # one find() at a time
+        self._cl_cache: tuple | None = None          # (when, rows for the page, Cache objects)
+        self._cc_lock = threading.Lock()
+        self._cc_thread: threading.Thread | None = None
+        self._cc = self._cc_blank()
+        self._cc_ask = _Ask()
 
     # ------------------------------------------------------------------ plumbing
     def _run(self, fn: Callable[[], Any]) -> dict:
@@ -81,6 +157,10 @@ class Api:
 
     def close(self) -> None:
         self._sc_cancel.set()                         # a running analysis stops after the current picture
+        self._ts_cancel.set()                         # temp scan / clean stop between files
+        self._tc_cancel.set()
+        self._tc_ask.release()
+        self._cc_ask.release()
         self._pool.shutdown(wait=False, cancel_futures=True)
 
     @property
@@ -135,8 +215,26 @@ class Api:
                     "last_scan": {"when": last["finished_at"], "files": last["files_seen"]} if last else None,
                     "suggestions": by, "ticked": {"count": t[0], "bytes": t[1]},
                     "bin": {"linis_bytes": sum(b.get("bytes", 0) for b in kept), "batches": len(kept)},
-                    "top_apps": top_apps, "top_folders": folders, "screens": self._screens_counts(conn)}
+                    "top_apps": top_apps, "top_folders": folders, "screens": self._screens_counts(conn),
+                    "temp": self._temp_summary(), "caches": self._caches_summary()}
         return self._run(go)
+
+    def _temp_summary(self) -> dict:
+        try:
+            from linis.core import temp_clean
+
+            return temp_clean.summary(self._ctx)
+        except Exception:  # noqa: BLE001 - the Overview must never fail because of this line
+            return {"old_bytes": 0, "total_bytes": 0, "days": 7, "when": None, "from": None}
+
+    def _caches_summary(self) -> dict | None:
+        """Only when caches_list already ran (never runs the tools from the Overview)."""
+        cached = self._cl_cache
+        if cached is None:
+            return None
+        rows = cached[1]
+        return {"total": sum(r["size"] for r in rows if r["available"]),
+                "tools": sum(1 for r in rows if r["available"] and r["size"]), "when": cached[0]}
 
     def _screens_counts(self, conn) -> dict:
         """Cheap counts for the Overview card (no Ollama / OCR checks)."""
@@ -714,10 +812,579 @@ class Api:
                                                                                     for row in t.rows]}
                               for t in (r.tables or [])],
                    "pending_action": ({"kind": pa.kind, "app": pa.app, "target": pa.target, "summary": pa.summary,
-                                       "needs_typed_name": bool(getattr(pa, "needs_typed_name", False))}
+                                       "needs_typed_name": bool(getattr(pa, "needs_typed_name", False)),
+                                       "options": self._json_safe(getattr(pa, "options", None) or {})}
                                       if pa is not None else None),
                    "overrides": [dict(o) for o in (r.pending_overrides or [])],
                    "model": r.model, "pending_clean": bool(r.pending_clean), "pending_undo": r.pending_undo}
             self._agent.clear_pending()       # the page asks the human; nothing stays armed here
             return out
         return self._run(go)
+
+    @staticmethod
+    def _json_safe(v):
+        """Plain JSON values only (pending-action options come from the assistant)."""
+        try:
+            return json.loads(json.dumps(v, default=str))
+        except (TypeError, ValueError):
+            return {}
+
+    # ------------------------------------------------------------------ old temp files (PRD S24)
+    # The page sends item ids from the CURRENT plan and a destination word, never paths (S20).
+    # temp_clean re-checks every item right before deleting it; autoclean's lock keeps the
+    # window's Clean up and the weekly run from overlapping.
+    @staticmethod
+    def _ts_blank() -> dict:
+        return {"running": False, "i": 0, "n": 0, "current_name": "", "done": False, "cancelled": False,
+                "error": None, "started_at": None, "result": None}
+
+    @staticmethod
+    def _tc_blank() -> dict:
+        return {"running": False, "i": 0, "n": 0, "current_name": "", "overflow": None, "done": False,
+                "error": None, "started_at": None, "result": None}
+
+    def _ts_set(self, **kw) -> None:
+        with self._t_lock:
+            self._ts.update(kw)
+
+    def _tc_set(self, **kw) -> None:
+        with self._t_lock:
+            self._tc.update(kw)
+
+    def _temp_busy(self) -> str | None:
+        with self._t_lock:
+            if self._ts["running"]:
+                return "Temporary files are being scanned. Wait for it to finish, or press Cancel."
+            if self._tc["running"]:
+                return "Temporary files are being cleaned. Wait for it to finish, or press Cancel."
+        return None
+
+    def temp_scan_start(self, days=None, include_windows=None) -> dict:
+        from linis.core import temp_clean
+
+        if days is not None:
+            try:
+                if isinstance(days, bool):
+                    raise ValueError
+                days = int(days)
+            except (TypeError, ValueError):
+                return {"error": "Pick 1, 3, 7 or 30 days, or everything not in use."}
+            if days not in temp_clean.DAY_CHOICES:
+                return {"error": "Pick 1, 3, 7 or 30 days, or everything not in use."}
+        win = None if include_windows is None else _yes(include_windows)
+        busy = self._temp_busy()
+        if busy:
+            return {"error": busy}
+        with self._t_lock:
+            self._ts_cancel.clear()
+            self._ts = self._ts_blank()
+            self._ts.update(running=True, started_at=time.time())
+            t = threading.Thread(target=self._temp_scan_job, args=(days, win), name="linis-temp-scan", daemon=True)
+            self._ts_thread = t
+        t.start()
+        return {"started": True, "days": days}
+
+    def _temp_scan_job(self, days, include_windows) -> None:
+        from linis.core import temp_clean
+
+        conn = None
+        try:
+            conn = db.open_db(self._ctx)
+
+            def progress(i: int, n: int, name: str) -> None:
+                self._ts_set(i=i, n=n, current_name=os.path.basename(str(name))[:160])
+
+            p = temp_clean.plan(self._ctx, conn, days=days, include_windows=include_windows, progress=progress,
+                                cancel=self._ts_cancel.is_set, **_accepts(temp_clean.plan, self._temp_kwargs))
+            if not p.cancelled:                       # a half-finished scan never replaces the last full one
+                temp_clean.save(self._ctx, p)
+                with self._t_lock:
+                    self._t_plan, self._t_plan_earlier = p, False
+            self._ts_set(running=False, done=True, cancelled=bool(p.cancelled),
+                         result={"items": len(p.items), "old_bytes": p.old_bytes, "seconds": p.seconds})
+        except Exception as e:  # noqa: BLE001 - plain words, never crash the window
+            audit.log(self._ctx, "gui_error", where="temp_scan", error=type(e).__name__,
+                      detail=traceback.format_exc()[-800:])
+            self._ts_set(running=False, done=True, cancelled=self._ts_cancel.is_set(),
+                         error=f"The scan stopped ({type(e).__name__}). Nothing was changed.")
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def temp_scan_progress(self) -> dict:
+        with self._t_lock:
+            out = {k: self._ts[k] for k in ("running", "i", "n", "current_name", "done", "cancelled", "error",
+                                             "started_at")}
+            out["result"] = dict(self._ts["result"]) if self._ts["result"] else None
+            return out
+
+    def temp_scan_cancel(self) -> dict:
+        with self._t_lock:
+            running = bool(self._ts["running"])
+        if running:
+            self._ts_cancel.set()
+        return {"ok": True, "running": running}
+
+    def _current_plan(self):
+        """The plan the page sees: this session's scan, else the one saved by an earlier one."""
+        from linis.core import temp_clean
+
+        with self._t_lock:
+            if self._t_plan is not None:
+                return self._t_plan, self._t_plan_earlier
+        p = temp_clean.load(self._ctx)
+        if p is None:
+            return None, False
+        with self._t_lock:
+            if self._t_plan is None:
+                self._t_plan, self._t_plan_earlier = p, True
+            return self._t_plan, self._t_plan_earlier
+
+    @staticmethod
+    def _rel(path: str, root: str) -> str:
+        try:
+            return os.path.relpath(path, root)
+        except ValueError:
+            return os.path.basename(path)
+
+    def _plan_out(self, p, earlier: bool) -> dict:
+        items = sorted(p.items, key=lambda it: (-it.size, it.id))
+        shown = items[:TEMP_PAGE_ROWS]
+        rest = items[TEMP_PAGE_ROWS:]
+        roots = list(p.roots)
+
+        def root_ix(r: str) -> int:
+            return roots.index(r) if r in roots else 0
+        return {
+            "has_plan": True, "earlier": bool(earlier), "created_at": p.created_at, "days": p.days,
+            "cutoff": p.cutoff, "roots": roots, "seconds": p.seconds, "cancelled": bool(p.cancelled),
+            "totals": {"total_bytes": p.total_bytes, "total_files": p.total_files, "old_bytes": p.old_bytes,
+                       "new_bytes": p.new_bytes, "in_use_bytes": p.in_use_bytes, "never_bytes": p.never_bytes,
+                       "items": len(p.items), "links": p.links, "errors": p.errors, "truncated": p.truncated},
+            "sources": [{"name": s.name, "owner": s.owner, "size": s.size, "old_bytes": s.old_bytes, "items": s.items}
+                        for s in sorted(p.sources, key=lambda s: (-s.old_bytes, -s.size)) if s.old_bytes][:TEMP_SOURCES],
+            "items": [{"id": it.id, "name": self._rel(it.path, it.root), "top": it.top, "root": root_ix(it.root),
+                       "owner": it.owner, "size": it.size, "files": it.files, "newest": it.newest,
+                       "is_dir": bool(it.is_dir)} for it in shown],
+            "more": len(rest), "more_bytes": sum(it.size for it in rest), "more_ids": [it.id for it in rest],
+            "in_use": [{"name": str(d.get("name", "")), "why": str(d.get("why", "")), "size": int(d.get("size") or 0)}
+                       for d in (p.in_use or [])[:TEMP_IN_USE]],
+        }
+
+    def temp_scan_result(self) -> dict:
+        def go():
+            p, earlier = self._current_plan()
+            if p is None:
+                return {"has_plan": False}
+            with self._t_lock:
+                return self._plan_out(p, earlier)
+        return self._guard(go)
+
+    @staticmethod
+    def _ids(ids) -> list[int]:
+        """Ints only: a path, a string or anything else is never an id."""
+        if not isinstance(ids, (list, tuple)):
+            raise GuiError("Pick the items to clean from the list. Nothing was deleted.")
+        out = []
+        for x in ids:
+            if isinstance(x, bool):
+                continue
+            if isinstance(x, int):
+                out.append(x)
+            elif isinstance(x, float) and x.is_integer():
+                out.append(int(x))
+        return out
+
+    def temp_clean_start(self, ids, destination="permanent") -> dict:
+        from linis.core import autoclean, temp_clean
+
+        def go():
+            want = self._ids(ids)
+            dest = str(destination or "")
+            if dest not in temp_clean.DESTINATIONS:
+                raise GuiError("Pick where the files go: Delete permanently or Recycle Bin. Nothing was deleted.")
+            busy = self._temp_busy()
+            if busy:
+                raise GuiError(busy)
+            p, _ = self._current_plan()
+            if p is None:
+                raise GuiError("Scan the temporary files first. Nothing was deleted.")
+            known = p.by_id()
+            picked = [i for i in dict.fromkeys(want) if i in known]
+            if not picked:
+                raise GuiError("Nothing selected from the current list. Nothing was deleted.")
+            if not autoclean.acquire(self._ctx):
+                raise GuiError("Another cleanup is running (maybe the weekly temp clean). Try again when it has "
+                               "finished. Nothing was deleted.")
+            try:
+                with self._t_lock:
+                    self._tc_cancel.clear()
+                    self._tc = self._tc_blank()
+                    self._tc.update(running=True, started_at=time.time(), n=len(picked))
+                    t = threading.Thread(target=self._temp_clean_job, args=(p, picked, dest),
+                                         name="linis-temp-clean", daemon=True)
+                    self._tc_thread = t
+                t.start()
+            except Exception:
+                autoclean.release(self._ctx)
+                with self._t_lock:
+                    self._tc = self._tc_blank()
+                raise
+            audit.log(self._ctx, "gui_temp_clean", items=len(picked), destination=dest)
+            return {"started": True, "items": len(picked), "bytes": sum(known[i].size for i in picked),
+                    "destination": dest}
+        return self._guard(go)
+
+    def _temp_clean_job(self, p, ids: list[int], dest: str) -> None:
+        from linis.core import autoclean, temp_clean
+
+        conn = None
+        try:
+            conn = db.open_db(self._ctx)
+
+            def progress(i: int, n: int, name: str) -> None:
+                self._tc_set(i=i, n=n, current_name=os.path.basename(str(name))[:160])
+
+            def ask(nbytes: int) -> bool:
+                return self._tc_ask.ask(nbytes, self._tc_set, self._tc_cancel.is_set)
+
+            res = temp_clean.execute(self._ctx, conn, p, ids, dest, ask_overflow=ask, progress=progress,
+                                     cancel=self._tc_cancel.is_set, **_accepts(temp_clean.execute, self._temp_kwargs))
+            names = {it.path: self._rel(it.path, it.root) for it in p.items}
+            self._drop_done(p, res)
+            result = {"message": res.message, "bytes_freed": res.bytes_freed, "free_after": res.free_after,
+                      "bytes_removed": res.bytes_removed, "destination": res.destination, "batch_id": res.batch_id,
+                      "deleted": len(res.deleted), "recycled": len(res.recycled), "partial": len(res.partial),
+                      "skipped_count": len(res.skipped),
+                      "skipped": [{"name": names.get(path, os.path.basename(path)), "why": str(why)}
+                                  for path, why in res.skipped[:20]],
+                      "locked_files": res.locked_files, "cancelled": bool(res.cancelled), "declined": bool(res.declined)}
+            self._tc_set(running=False, done=True, result=result)
+        except Exception as e:  # noqa: BLE001
+            audit.log(self._ctx, "gui_error", where="temp_clean", error=type(e).__name__,
+                      detail=traceback.format_exc()[-800:])
+            self._tc_set(running=False, done=True,
+                         error=f"The cleanup stopped ({type(e).__name__}). What was already deleted is listed in History.")
+        finally:
+            if conn is not None:
+                conn.close()
+            autoclean.release(self._ctx)
+
+    def _drop_done(self, p, res) -> None:
+        """Take what was cleaned out of the plan, so the list on the page stays true."""
+        from linis.core import temp_clean
+
+        gone = {path for path, _ in res.deleted} | {path for path, _ in res.recycled}
+        partial = {path: removed for path, removed, _ in res.partial}
+        with self._t_lock:
+            if self._t_plan is not p:
+                return
+            keep = []
+            for it in p.items:
+                if it.path in gone:
+                    continue
+                if it.path in partial:
+                    it.size = max(0, it.size - int(partial[it.path] or 0))
+                keep.append(it)
+            p.items = keep
+            self._recount(p)
+        try:
+            temp_clean.save(self._ctx, p)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _recount(p) -> None:
+        p.old_bytes = sum(it.size for it in p.items)
+        by: dict[tuple[str, str], list] = {}
+        for it in p.items:
+            by.setdefault((it.root, it.top), []).append(it)
+        for s in p.sources:
+            mine = [it for (root, top), lst in by.items() if top == s.name for it in lst]
+            s.old_bytes = sum(it.size for it in mine)
+            s.items = len(mine)
+
+    def temp_clean_progress(self) -> dict:
+        with self._t_lock:
+            out = {k: self._tc[k] for k in ("running", "i", "n", "current_name", "overflow", "done", "error",
+                                             "started_at")}
+            r = self._tc["result"]
+            out["result"] = {**r, "skipped": [dict(x) for x in r["skipped"]]} if r else None
+            return out
+
+    def temp_clean_cancel(self) -> dict:
+        with self._t_lock:
+            running = bool(self._tc["running"])
+        if running:
+            self._tc_cancel.set()
+            self._tc_ask.release()
+        return {"ok": True, "running": running}
+
+    def temp_overflow_answer(self, yes=False) -> dict:
+        """The page's answer to "X GB doesn't fit in the Recycle Bin. Delete that part permanently?"."""
+        if not self._tc_ask.answer(_yes(yes)):
+            return {"error": "Linis isn't waiting for an answer any more."}
+        return {"ok": True}
+
+    # ---- settings (temp_clean settings + the weekly task)
+    def _temp_settings(self) -> dict:
+        from linis.core import autoclean, temp_clean
+
+        s = temp_clean.settings(self.conn)
+        try:
+            st = autoclean.status(self._ctx)
+        except Exception:  # noqa: BLE001 - Task Scheduler not answering never breaks the dialog
+            st = {"enabled": False}
+        return {"older_days": s["older_days"], "destination": s["destination"], "never": list(s["never"]),
+                "windows": s["windows"], "auto": s["auto"], "auto_enabled": bool(st.get("enabled")),
+                "day_choices": list(temp_clean.DAY_CHOICES), "destinations": list(temp_clean.DESTINATIONS),
+                "windows_temp": str(temp_clean.windows_temp(self._ctx))}
+
+    def temp_settings_get(self) -> dict:
+        return self._run(self._temp_settings)
+
+    def temp_settings_set(self, key: str, value) -> dict:
+        """Keys: older_days, destination, windows, auto. Never / always change only through ids
+        (temp_never_add / temp_never_remove), so the page never sends a path."""
+        def go():
+            from linis.core import autoclean, temp_clean
+
+            k = str(key or "")
+            if k not in ("older_days", "destination", "windows", "auto"):
+                raise GuiError(f"Unknown setting {k!r}.")
+            try:
+                if k == "auto":
+                    autoclean.set_auto(self._ctx, self.conn, str(value))
+                elif k == "older_days":
+                    if isinstance(value, bool):
+                        raise ValueError("older_days must be one of 1, 3, 7, 30, or 0 (everything not in use)")
+                    try:
+                        v = int(value)
+                    except (TypeError, ValueError):
+                        raise ValueError("older_days must be one of 1, 3, 7, 30, or 0 (everything not in use)") from None
+                    temp_clean.set_setting(self.conn, k, v)
+                elif k == "windows":
+                    temp_clean.set_setting(self.conn, k, _yes(value))
+                else:
+                    temp_clean.set_setting(self.conn, k, value)
+            except (ValueError, KeyError, RuntimeError) as e:
+                raise GuiError(str(e).strip("'\"")) from None
+            return self._temp_settings()
+        return self._run(go)
+
+    def temp_never_add(self, item_id) -> dict:
+        """Add the TOP-LEVEL folder of plan item ``item_id`` (inside its Temp root) to Never touch."""
+        def go():
+            from linis.core import temp_clean
+
+            if isinstance(item_id, bool) or not isinstance(item_id, (int, float)) or int(item_id) != item_id:
+                raise GuiError("Pick an item from the list.")
+            with self._t_lock:
+                if self._tc["running"]:
+                    raise GuiError("Wait until the cleanup has finished.")
+            p, _ = self._current_plan()
+            it = p.by_id().get(int(item_id)) if p is not None else None
+            if it is None:
+                raise GuiError("That item isn't in the current list any more. Scan again.")
+            folder = os.path.join(it.root, it.top)
+            temp_clean.add_never(self.conn, folder)
+            with self._t_lock:
+                out = [x for x in p.items if x.root == it.root and x.top == it.top]
+                p.items = [x for x in p.items if not (x.root == it.root and x.top == it.top)]
+                moved = sum(x.size for x in out)
+                p.never_bytes += moved
+                self._recount(p)
+            try:
+                temp_clean.save(self._ctx, p)
+            except OSError:
+                pass
+            audit.log(self._ctx, "gui_temp_never", folder=folder)
+            return {"ok": True, "name": it.top, "removed": len(out), "bytes": moved}
+        return self._run(go)
+
+    def temp_never_remove(self, index) -> dict:
+        def go():
+            from linis.core import temp_clean
+
+            s = temp_clean.settings(self.conn)
+            if isinstance(index, bool) or not isinstance(index, (int, float)) or int(index) != index \
+                    or not 0 <= int(index) < len(s["never"]):
+                raise GuiError("That folder isn't in the Never touch list.")
+            temp_clean.remove_never(self.conn, s["never"][int(index)])
+            return self._temp_settings()
+        return self._run(go)
+
+    # ------------------------------------------------------------------ developer caches (PRD S25)
+    # Fixed tool commands only (dev_caches decides them); the page sends a tool name, option
+    # keys and model names, all checked against what find() reported before anything runs.
+    def _guard(self, fn: Callable[[], Any]) -> dict:
+        """Like _run, for calls that must not wait behind the worker thread."""
+        try:
+            out = fn()
+            return out if isinstance(out, dict) else {"result": out}
+        except GuiError as e:
+            return {"error": str(e)}
+        except Exception as e:  # noqa: BLE001
+            audit.log(self._ctx, "gui_error", error=type(e).__name__, detail=traceback.format_exc()[-800:])
+            return {"error": f"Something went wrong ({type(e).__name__}). Nothing was changed."}
+
+    @staticmethod
+    def _dev():
+        from linis.core import dev_caches
+
+        return dev_caches
+
+    def _dev_kwargs(self, fn: Callable) -> dict:
+        return _accepts(fn, self._caches_kwargs)
+
+    @staticmethod
+    def _cmdline(argv) -> str:
+        import subprocess
+
+        return subprocess.list2cmdline([str(a) for a in argv]) if argv else ""
+
+    def _cache_out(self, c) -> dict:
+        return {"tool": c.tool, "label": c.label, "available": bool(c.available), "size": int(c.size or 0),
+                "path": str(c.path) if c.path else "", "command": self._cmdline(c.command),
+                "hint": c.hint or "", "note": c.note or "",
+                "items": None if c.items is None else [{"name": i.name, "size": int(i.size or 0), "detail": i.detail or ""}
+                                                       for i in c.items],
+                "options": {str(k): str(v) for k, v in (c.options or {}).items()}}
+
+    def _caches(self, refresh: bool = False) -> tuple[list, list[dict]]:
+        dc = self._dev()
+        with self._cl_lock:
+            cached = self._cl_cache
+            if cached is not None and not refresh and time.time() - cached[0] < CACHES_TTL:
+                return cached[2], cached[1]
+            found = dc.find(self._ctx, **self._dev_kwargs(dc.find))
+            rows = [self._cache_out(c) for c in found]
+            self._cl_cache = (time.time(), rows, found)
+            return found, rows
+
+    def caches_list(self, refresh=False) -> dict:
+        def go():
+            _, rows = self._caches(_yes(refresh))
+            when = self._cl_cache[0] if self._cl_cache else time.time()
+            return {"caches": [dict(r) for r in rows], "measured_at": when,
+                    "total": sum(r["size"] for r in rows if r["available"])}
+        return self._guard(go)
+
+    def _cache_check(self, tool, options, items) -> tuple[str, dict, list[str] | None, dict, list]:
+        """Validate a clear request BEFORE anything runs. Returns (tool, options, items, row, commands)."""
+        dc = self._dev()
+        t = str(tool or "")
+        known = getattr(dc, "TOOLS", None)
+        if known is not None and t not in known:
+            raise GuiError(f"Linis doesn't know a cache called {t!r}. Nothing was changed.")
+        if options is None:
+            opts: dict = {}
+        elif isinstance(options, dict):
+            opts = {str(k): True for k, v in options.items() if _yes(v) or v == 1}
+        else:
+            raise GuiError("Unknown options. Nothing was changed.")
+        if items is None:
+            names = None
+        elif isinstance(items, (list, tuple)) and all(isinstance(x, str) for x in items):
+            names = list(dict.fromkeys(items))
+        else:
+            raise GuiError("Pick the models from the list. Nothing was changed.")
+        found, rows = self._caches()
+        mine = [r for r in rows if r["tool"] == t]          # pip can have two rows (one per Python)
+        row = next((r for r in mine if r["available"]), mine[0] if mine else None)
+        if row is None:
+            raise GuiError(f"Linis doesn't know a cache called {t!r}. Nothing was changed.")
+        if not row["available"]:
+            raise GuiError(f"{row['label']} isn't installed on this laptop. Nothing was changed.")
+        for k in opts:
+            if k not in row["options"]:
+                raise GuiError(f"Unknown option {k!r} for {row['label']}. Nothing was changed.")
+        if row["items"] is not None:
+            if not names:
+                raise GuiError("Tick at least one model to remove. Nothing was changed.")
+            have = {i["name"] for i in row["items"]}
+            bad = [n for n in names if n not in have]
+            if bad:
+                raise GuiError(f"{bad[0]!r} isn't in the list for {row['label']}. Nothing was changed.")
+        elif names:
+            raise GuiError(f"{row['label']} has no models to pick. Nothing was changed.")
+        try:
+            cmds = dc.commands_for(t, opts or None, names, caches=found)
+        except ValueError as e:
+            raise GuiError(f"{e} Nothing was changed.") from None
+        return t, opts, names, row, [self._cmdline(c) for c in (cmds or [])]
+
+    def caches_commands(self, tool, options=None, items=None) -> dict:
+        """Read-only: the exact commands a clear would run (for the confirm dialog)."""
+        def go():
+            t, _, names, row, cmds = self._cache_check(tool, options, items)
+            picked = [i for i in (row["items"] or []) if names and i["name"] in names]
+            return {"tool": t, "label": row["label"], "commands": cmds,
+                    "items": [dict(i) for i in picked],
+                    "bytes": sum(i["size"] for i in picked) if row["items"] is not None else
+                    sum(r["size"] for r in self._caches()[1] if r["tool"] == t and r["available"])}
+        return self._guard(go)
+
+    @staticmethod
+    def _cc_blank() -> dict:
+        return {"running": False, "tool": None, "overflow": None, "done": False, "error": None,
+                "started_at": None, "result": None}
+
+    def _cc_set(self, **kw) -> None:
+        with self._cc_lock:
+            self._cc.update(kw)
+
+    def caches_clear(self, tool, options=None, items=None) -> dict:
+        def go():
+            t, opts, names, row, cmds = self._cache_check(tool, options, items)
+            with self._cc_lock:
+                if self._cc["running"]:
+                    raise GuiError("A cache is being cleared. Wait for it to finish.")
+                self._cc = self._cc_blank()
+                self._cc.update(running=True, tool=t, started_at=time.time())
+                th = threading.Thread(target=self._caches_job, args=(t, opts, names), name="linis-caches",
+                                      daemon=True)
+                self._cc_thread = th
+            th.start()
+            audit.log(self._ctx, "gui_cache_clear", tool=t, options=sorted(opts), items=names or [])
+            return {"started": True, "tool": t, "commands": cmds}
+        return self._guard(go)
+
+    def _caches_job(self, tool: str, opts: dict, names: list[str] | None) -> None:
+        dc = self._dev()
+        conn = None
+        try:
+            conn = db.open_db(self._ctx)
+
+            def confirm_permanent(*a, **_k) -> bool:
+                n = next((x for x in a if isinstance(x, (int, float)) and not isinstance(x, bool)), 0)
+                return self._cc_ask.ask(int(n), self._cc_set, lambda: False)
+
+            kw = self._dev_kwargs(dc.clear)
+            res = dc.clear(self._ctx, conn, tool, options=opts or None, items=names,
+                           confirm_permanent=confirm_permanent, **kw)
+            self._cc_set(running=False, done=True,
+                         result={"tool": res.tool, "ok": bool(res.ok), "message": res.message,
+                                 "bytes_freed": int(res.bytes_freed or 0), "partial": bool(res.partial),
+                                 "output": str(res.output or "")[-2000:]})
+        except Exception as e:  # noqa: BLE001
+            audit.log(self._ctx, "gui_error", where="caches", error=type(e).__name__,
+                      detail=traceback.format_exc()[-800:])
+            self._cc_set(running=False, done=True, error=f"Clearing stopped ({type(e).__name__}).")
+        finally:
+            with self._cl_lock:
+                self._cl_cache = None                  # sizes changed: measure again next time
+            if conn is not None:
+                conn.close()
+
+    def caches_progress(self) -> dict:
+        with self._cc_lock:
+            out = {k: self._cc[k] for k in ("running", "tool", "overflow", "done", "error", "started_at")}
+            out["result"] = dict(self._cc["result"]) if self._cc["result"] else None
+            return out
+
+    def caches_overflow_answer(self, yes=False) -> dict:
+        """Hugging Face only: the selected model folders don't fit in the Recycle Bin; delete them for good?"""
+        if not self._cc_ask.answer(_yes(yes)):
+            return {"error": "Linis isn't waiting for an answer any more."}
+        return {"ok": True}

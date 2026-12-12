@@ -219,6 +219,187 @@
     return { ...base, program_folder: prog, items, needs_admin: true, total: items.reduce((x, i) => x + i.size, 0), too_big: tooBig };
   };
 
+  // ---------------------------------------------------------------- temporary files & caches (all made up)
+  const TEMP = H + '\\AppData\\Local\\Temp';
+  let tempSettings = { older_days: 7, destination: 'permanent', never: [], windows: false, auto: 'off' };
+  let tempPlan = null;               // the page's plan dict (like temp_scan_result)
+  let tempAll = [];                  // every item of the plan (the page gets the first 500)
+  let tempScan = null, tempScanLast = { running: false, i: 0, n: 0, current_name: '', done: false, cancelled: false, error: null, started_at: null, result: null };
+  let tempClean = null, tempCleanLast = { running: false, i: 0, n: 0, current_name: '', overflow: null, done: false, error: null, started_at: null, result: null };
+  const BIN_CAP = 20 * GB;          // smaller than the mock Temp folder, so Recycle mode shows the overflow question
+  let rnd = 7;
+  const rand = () => { rnd = (rnd * 16807) % 2147483647; return rnd / 2147483647; };
+  const hex = (n) => Array.from({ length: n }, () => '0123456789abcdef'[Math.floor(rand() * 16)]).join('');
+  const TEMP_SOURCES = [
+    // name, owner, total, how many items, days since last change (max)
+    ['1opimmzi', 'Visual Studio installer', 4.05 * GB, 1, 120],
+    ['VSTelem', 'Visual Studio telemetry', 1.42 * GB, 1, 40],
+    ['upd-edge-3f1c', 'Microsoft Edge update', 2.3 * GB, 1, 64],
+    ['upd-edge-9a07', 'Microsoft Edge update', 2.1 * GB, 1, 33],
+    ['DockerDesktopUpdates', 'Docker Desktop update', 3.6 * GB, 3, 90],
+    ['pytest-of-you', 'pytest', 0.9 * GB, 140, 25],
+    ['chrome_BITS_12884', 'Google Chrome', 0.35 * GB, 1, 210],
+    ['NVIDIA Corporation', 'NVIDIA', 1.1 * GB, 12, 300],
+    ['is-K2P1Q.tmp', 'Installer (Inno Setup)', 0.21 * GB, 1, 18],
+    ['Discord', 'Discord', 0.18 * GB, 4, 12],
+    ['msedge_url_fetcher_5520', 'Microsoft Edge', 0.08 * GB, 1, 9],
+  ];
+  function buildTempItems(days) {
+    rnd = 7;
+    const cut = days === 0 ? Infinity : days;
+    const out = [];
+    for (const [name, owner, total, n, maxAge] of TEMP_SOURCES) {
+      if (tempSettings.never.some(p => p.toLowerCase() === (TEMP + '\\' + name).toLowerCase())) continue;
+      for (let k = 0; k < n; k++) {
+        const ageDays = Math.max(0.5, maxAge * (0.3 + rand() * 0.7));
+        if (cut !== Infinity && ageDays < cut) continue;
+        const rel = n === 1 ? name : `${name}\\${name.startsWith('pytest') ? 'pytest-' + (2000 + k) : 'part-' + hex(6)}`;
+        out.push({ name: rel, top: name, root: 0, owner, size: n === 1 ? Math.round(total) : Math.round(total / n * (0.5 + rand())), files: Math.round(5 + rand() * 4000), newest: now() - ageDays * DAY, is_dir: !name.endsWith('.tmp') });
+      }
+    }
+    // hundreds of loose leftovers (so the list has more than 500 rows)
+    for (let k = 0; k < 470; k++) {
+      const ageDays = 1 + rand() * 400;
+      if (cut !== Infinity && ageDays < cut) continue;
+      const kind = rand();
+      const name = kind < 0.4 ? `tmp${hex(4).toUpperCase()}.tmp` : kind < 0.7 ? `wct${hex(4).toUpperCase()}.tmp` : kind < 0.9 ? `${hex(8)}-${hex(4)}.log` : `{${hex(8)}-${hex(4)}}`;
+      out.push({ name, top: name, root: 0, owner: kind < 0.4 ? 'Temporary file' : kind < 0.7 ? 'Windows' : '', size: Math.round(rand() * rand() * 60 * MB), files: kind < 0.9 ? 1 : Math.round(rand() * 30), newest: now() - ageDays * DAY, is_dir: kind >= 0.9 });
+    }
+    out.sort((a, b) => b.size - a.size);
+    out.forEach((it, i) => { it.id = i + 1; });
+    return out;
+  }
+  function tempPlanDict(days, createdAt) {
+    const items = tempAll;
+    const shown = items.slice(0, 500), rest = items.slice(500);
+    const old = items.reduce((a, x) => a + x.size, 0);
+    const neverBytes = tempSettings.never.length ? 4.05 * GB : 0;
+    const src = {};
+    items.forEach(it => { const s = src[it.top] || (src[it.top] = { name: it.top, owner: it.owner, size: 0, old_bytes: 0, items: 0 }); s.old_bytes += it.size; s.size += it.size; s.items++; });
+    return {
+      has_plan: true, earlier: false, created_at: createdAt, days, cutoff: days ? now() - days * DAY : now() + 60, roots: [TEMP], seconds: 4.2, cancelled: false,
+      totals: { total_bytes: old + 4.9 * GB + 0.3 * GB + neverBytes, total_files: 757384, old_bytes: old, new_bytes: days === 0 ? 0 : 4.9 * GB,
+        in_use_bytes: 0.3 * GB, never_bytes: neverBytes, items: items.length, links: 2, errors: 0, truncated: 0 },
+      sources: Object.values(src).filter(s => s.old_bytes).sort((a, b) => b.old_bytes - a.old_bytes).slice(0, 12),
+      items: shown.map(x => ({ ...x })), more: rest.length, more_bytes: rest.reduce((a, x) => a + x.size, 0), more_ids: rest.map(x => x.id),
+      in_use: [
+        { name: 'claude', why: 'node.exe has files open here', size: 0.21 * GB },
+        { name: 'Discord\\cache_data', why: 'Discord.exe is running', size: 0.06 * GB },
+        { name: 'MicrosoftEdgeDownloads\\8c2f', why: 'msedge.exe has files open here', size: 0.03 * GB },
+      ],
+    };
+  }
+  const tempScanTick = () => {
+    if (!tempScan || tempScan.finished) return;
+    const r = tempScan;
+    const n = 6526;
+    const frac = (Date.now() - r.start) / 4000;
+    const i = Math.min(n, Math.floor(frac * n) + 1);
+    const names = TEMP_SOURCES.map(x => x[0]);
+    tempScanLast = { ...tempScanLast, i, n, current_name: names[i % names.length] };
+    if (frac >= 1 || r.cancelled) {
+      r.finished = true;
+      if (!r.cancelled) {
+        tempAll = buildTempItems(r.days);
+        tempPlan = tempPlanDict(r.days, now());
+      }
+      tempScanLast = { ...tempScanLast, running: false, done: true, cancelled: !!r.cancelled,
+        result: { items: tempAll.length, old_bytes: tempAll.reduce((a, x) => a + x.size, 0), seconds: 4 } };
+    }
+  };
+  const tempCleanTick = () => {
+    if (!tempClean || tempClean.finished) return;
+    const r = tempClean;
+    if (r.waiting) return;                         // waiting for the overflow answer
+    const frac = (Date.now() - r.start) / 3500;
+    const i = Math.min(r.items.length, Math.floor(frac * r.items.length) + 1);
+    tempCleanLast = { ...tempCleanLast, i, n: r.items.length, current_name: (r.items[i - 1] || {}).name || '' };
+    if (frac >= 1 || r.cancelled) {
+      r.finished = true;
+      const done = r.cancelled ? r.items.slice(0, Math.max(0, i - 1)) : r.items;
+      const locked = done.filter(x => x.top === 'Discord');
+      const gone = done.filter(x => x.top !== 'Discord');
+      const removed = gone.reduce((a, x) => a + x.size, 0);
+      let recycled = 0, deleted = gone.length;
+      let freed = removed;
+      if (r.dest === 'recycle') {
+        const fits = Math.min(removed, BIN_CAP);
+        recycled = gone.length; deleted = 0; freed = removed - fits;
+        if (fits) bin.push({ id: nextBatch++, label: 'Old temporary files', started_at: now(), items: gone.length, bytes: fits });
+      }
+      freeBytes += freed;
+      const ids = new Set(gone.map(x => x.id));
+      tempAll = tempAll.filter(x => !ids.has(x.id));
+      tempPlan = { ...tempPlanDict(tempPlan.days, tempPlan.created_at) };
+      tempCleanLast = { ...tempCleanLast, running: false, done: true, overflow: null,
+        result: { message: `Deleted ${(removed / GB).toFixed(1)} GB.`, bytes_freed: freed, free_after: freeBytes, bytes_removed: removed, destination: r.dest,
+          batch_id: 77, deleted, recycled, partial: 0, skipped_count: locked.length,
+          skipped: locked.map(x => ({ name: x.name, why: 'in use — Discord.exe has files open here' })), locked_files: locked.length ? 3 : 0,
+          cancelled: !!r.cancelled, declined: false } };
+    }
+  };
+
+  const OLLAMA = [
+    { name: 'qwen2.5vl:3b', size: 3.2 * GB, detail: 'used by the Screenshot Analyzer' },
+    { name: 'qwen2.5:7b', size: 4.7 * GB, detail: 'used by the assistant' },
+    { name: 'llama3.1:8b', size: 4.9 * GB, detail: '' },
+    { name: 'qwen2.5:3b', size: 1.9 * GB, detail: '' },
+  ];
+  let caches = [
+    { tool: 'npm', label: 'npm cache', available: true, size: 5.0 * GB, path: H + '\\AppData\\Local\\npm-cache', command: 'npm.cmd cache clean --force', hint: '', note: '', items: null, options: {} },
+    { tool: 'pip', label: 'pip cache (Python 3.14)', available: true, size: 0.5 * GB, path: H + '\\AppData\\Local\\pip\\cache', command: 'py -m pip cache purge', hint: '', note: '', items: null, options: {} },
+    { tool: 'nuget', label: 'NuGet cache', available: true, size: 0.3 * GB, path: H + '\\.nuget\\packages', command: 'dotnet nuget locals all --clear', hint: '', note: 'Close Visual Studio and running builds first.', items: null, options: {} },
+    { tool: 'docker', label: 'Docker', available: true, size: 5.2 * GB, path: H + '\\AppData\\Local\\Docker\\wsl\\disk\\docker_data.vhdx', command: 'docker system prune -f',
+      hint: 'The WSL disk file (docker_data.vhdx) doesn\'t shrink by itself after a prune. To give the space back: Docker Desktop → Troubleshoot → Clean / Purge data.',
+      note: 'Stopped containers, unused networks and build cache.', items: null, options: { all: 'Also remove unused images and volumes (-a --volumes)' } },
+    { tool: 'ollama', label: 'Ollama models', available: true, size: OLLAMA.reduce((a, m) => a + m.size, 0), path: H + '\\.ollama\\models', command: '', hint: '', note: 'Tick the models to remove; you can pull them again later.', items: OLLAMA.map(m => ({ ...m })), options: {} },
+    { tool: 'gradle', label: 'Gradle caches', available: false, size: 0, path: '', command: '', hint: '', note: '', items: null, options: {} },
+    { tool: 'pnpm', label: 'pnpm store', available: false, size: 0, path: '', command: '', hint: '', note: '', items: null, options: {} },
+    { tool: 'yarn', label: 'Yarn cache', available: false, size: 0, path: '', command: '', hint: '', note: '', items: null, options: {} },
+    { tool: 'huggingface', label: 'Hugging Face models', available: false, size: 0, path: '', command: '', hint: '', note: '', items: null, options: {} },
+  ];
+  let cachesListed = false;
+  let cacheJob = null, cacheLast = { running: false, tool: null, overflow: null, done: false, error: null, started_at: null, result: null };
+  const cacheCheck = (tool, options, items) => {
+    const c = caches.find(x => x.tool === tool);
+    if (!c) return { error: `Linis doesn't know a cache called '${tool}'. Nothing was changed.` };
+    if (!c.available) return { error: `${c.label} isn't installed on this laptop. Nothing was changed.` };
+    for (const k of Object.keys(options || {})) if (!(k in c.options)) return { error: `Unknown option '${k}' for ${c.label}. Nothing was changed.` };
+    if (c.items) {
+      if (!items || !items.length) return { error: 'Tick at least one model to remove. Nothing was changed.' };
+      const bad = items.find(n => !c.items.some(i => i.name === n));
+      if (bad) return { error: `'${bad}' isn't in the list for ${c.label}. Nothing was changed.` };
+    }
+    let cmds;
+    if (tool === 'ollama') cmds = items.map(n => `ollama rm ${n}`);
+    else if (tool === 'docker') cmds = [c.command + (options && options.all ? ' -a --volumes' : '')];
+    else if (tool === 'pip') cmds = ['py -m pip cache purge'];
+    else cmds = [c.command];
+    const picked = c.items ? c.items.filter(i => items.includes(i.name)) : [];
+    return { c, cmds, picked };
+  };
+  const cacheTick = () => {
+    if (!cacheJob || cacheJob.finished) return;
+    const r = cacheJob;
+    if ((Date.now() - r.start) / 3000 < 1) return;
+    r.finished = true;
+    const c = caches.find(x => x.tool === r.tool);
+    let freed;
+    if (c.items) {
+      freed = c.items.filter(i => r.items.includes(i.name)).reduce((a, i) => a + i.size, 0);
+      c.items = c.items.filter(i => !r.items.includes(i.name));
+      c.size -= freed;
+    } else {
+      freed = r.tool === 'docker' && !(r.options && r.options.all) ? 1.6 * GB : c.size * 0.96;
+      c.size -= freed;
+    }
+    freeBytes += freed;
+    const partial = r.tool === 'nuget';
+    cacheLast = { ...cacheLast, running: false, done: true, result: { tool: r.tool, ok: true, partial,
+      message: partial ? 'NuGet cleared most of its cache, but some files were in use (a build may be running).' : c.items ? `Removed ${r.items.join(', ')}.` : `Cleared the ${c.label} cache.`,
+      bytes_freed: freed, output: 'done' } };
+  };
+
   let startupOn = false;
   const api = {
     async setup_check() {
@@ -234,6 +415,116 @@
     },
     async startup_status() { await wait(80); return { enabled: startupOn, current: startupOn, note: '' }; },
     async startup_set(on) { await wait(150); startupOn = !!on; return { enabled: startupOn, current: startupOn, note: '' }; },
+    // ---- temporary files
+    async temp_scan_result() { await wait(150); tempScanTick(); return tempPlan ? { ...tempPlan, items: tempPlan.items.map(x => ({ ...x })) } : { has_plan: false }; },
+    async temp_scan_start(days) {
+      await wait(100);
+      tempScanTick(); tempCleanTick();
+      if (tempScan && !tempScan.finished) return { error: 'Temporary files are being scanned. Wait for it to finish, or press Cancel.' };
+      if (tempClean && !tempClean.finished) return { error: 'Temporary files are being cleaned. Wait for it to finish, or press Cancel.' };
+      const d = days === null || days === undefined ? tempSettings.older_days : Number(days);
+      if (![1, 3, 7, 30, 0].includes(d)) return { error: 'Pick 1, 3, 7 or 30 days, or everything not in use.' };
+      tempScan = { start: Date.now(), days: d, cancelled: false, finished: false };
+      tempScanLast = { running: true, i: 0, n: 0, current_name: '', done: false, cancelled: false, error: null, started_at: now(), result: null };
+      return { started: true, days: d };
+    },
+    async temp_scan_progress() { await wait(40); tempScanTick(); return { ...tempScanLast }; },
+    async temp_scan_cancel() { await wait(50); const running = !!(tempScan && !tempScan.finished); if (running) tempScan.cancelled = true; return { ok: true, running }; },
+    async temp_clean_start(ids, destination) {
+      await wait(200);
+      if (!Array.isArray(ids)) return { error: 'Pick the items to clean from the list. Nothing was deleted.' };
+      if (!['permanent', 'recycle'].includes(destination)) return { error: 'Pick where the files go: Delete permanently or Recycle Bin. Nothing was deleted.' };
+      tempScanTick(); tempCleanTick();
+      if ((tempScan && !tempScan.finished) || (tempClean && !tempClean.finished)) return { error: 'Temporary files are being scanned or cleaned. Wait for it to finish.' };
+      if (!tempPlan) return { error: 'Scan the temporary files first. Nothing was deleted.' };
+      const want = new Set(ids.filter(x => Number.isInteger(x)));
+      const items = tempAll.filter(x => want.has(x.id));
+      if (!items.length) return { error: 'Nothing selected from the current list. Nothing was deleted.' };
+      const bytes = items.reduce((a, x) => a + x.size, 0);
+      tempClean = { start: Date.now(), items, dest: destination, cancelled: false, finished: false, waiting: false };
+      tempCleanLast = { running: true, i: 0, n: items.length, current_name: '', overflow: null, done: false, error: null, started_at: now(), result: null };
+      if (destination === 'recycle' && bytes > BIN_CAP) {
+        tempClean.waiting = true;
+        tempCleanLast.overflow = bytes - BIN_CAP;
+      }
+      return { started: true, items: items.length, bytes, destination };
+    },
+    async temp_clean_progress() { await wait(40); tempCleanTick(); return { ...tempCleanLast }; },
+    async temp_clean_cancel() {
+      await wait(50);
+      const running = !!(tempClean && !tempClean.finished);
+      if (running) {
+        tempClean.cancelled = true;
+        if (tempClean.waiting) { tempClean.waiting = false; tempClean.items = []; tempCleanLast.overflow = null; }
+      }
+      return { ok: true, running };
+    },
+    async temp_overflow_answer(yes) {
+      await wait(80);
+      if (!tempClean || !tempClean.waiting) return { error: 'Linis isn\'t waiting for an answer any more.' };
+      tempClean.waiting = false;
+      tempCleanLast.overflow = null;
+      if (yes !== true) {
+        tempClean.finished = true;
+        tempCleanLast = { ...tempCleanLast, running: false, done: true, result: { message: 'Nothing was deleted.', bytes_freed: 0, free_after: freeBytes, bytes_removed: 0,
+          destination: 'recycle', batch_id: 78, deleted: 0, recycled: 0, partial: 0, skipped_count: tempClean.items.length, skipped: [], locked_files: 0, cancelled: false, declined: true } };
+      } else tempClean.start = Date.now();
+      return { ok: true };
+    },
+    async temp_settings_get() { await wait(120); return { ...tempSettings, never: tempSettings.never.slice(), auto_enabled: tempSettings.auto === 'weekly', day_choices: [1, 3, 7, 30, 0], destinations: ['permanent', 'recycle'], windows_temp: 'C:\\Windows\\Temp' }; },
+    async temp_settings_set(key, value) {
+      await wait(150);
+      if (key === 'older_days') { if (![1, 3, 7, 30, 0].includes(Number(value)) || typeof value === 'boolean') return { error: 'older_days must be one of 1, 3, 7, 30, or 0 (everything not in use)' }; tempSettings.older_days = Number(value); }
+      else if (key === 'destination') { if (!['permanent', 'recycle'].includes(value)) return { error: "destination must be 'permanent' or 'recycle'" }; tempSettings.destination = value; }
+      else if (key === 'windows') tempSettings.windows = value === true;
+      else if (key === 'auto') { if (!['off', 'weekly'].includes(value)) return { error: "auto must be 'off' or 'weekly'" }; tempSettings.auto = value; }
+      else return { error: `Unknown setting '${key}'.` };
+      return api.temp_settings_get();
+    },
+    async temp_never_add(id) {
+      await wait(200);
+      const it = tempAll.find(x => x.id === id);
+      if (!it) return { error: 'That item isn\'t in the current list any more. Scan again.' };
+      const folder = TEMP + '\\' + it.top;
+      if (!tempSettings.never.includes(folder)) tempSettings.never.push(folder);
+      const out = tempAll.filter(x => x.top === it.top);
+      tempAll = tempAll.filter(x => x.top !== it.top);
+      const bytes = out.reduce((a, x) => a + x.size, 0);
+      tempPlan = tempPlanDict(tempPlan.days, tempPlan.created_at);
+      tempPlan.totals.never_bytes = bytes + (tempPlan.totals.never_bytes || 0);
+      return { ok: true, name: it.top, removed: out.length, bytes };
+    },
+    async temp_never_remove(index) {
+      await wait(150);
+      if (!Number.isInteger(index) || index < 0 || index >= tempSettings.never.length) return { error: 'That folder isn\'t in the Never touch list.' };
+      tempSettings.never.splice(index, 1);
+      return api.temp_settings_get();
+    },
+    // ---- developer caches
+    async caches_list(refresh) {
+      await wait(refresh || !cachesListed ? 1500 : 150);
+      cachesListed = true;
+      return { caches: caches.map(c => ({ ...c, items: c.items ? c.items.map(i => ({ ...i })) : null, options: { ...c.options } })), measured_at: now(),
+        total: caches.filter(c => c.available).reduce((a, c) => a + c.size, 0) };
+    },
+    async caches_commands(tool, options, items) {
+      await wait(120);
+      const r = cacheCheck(tool, options, items);
+      if (r.error) return r;
+      return { tool, label: r.c.label, commands: r.cmds, items: r.picked, bytes: r.c.items ? r.picked.reduce((a, i) => a + i.size, 0) : r.c.size };
+    },
+    async caches_clear(tool, options, items) {
+      await wait(150);
+      const r = cacheCheck(tool, options, items);
+      if (r.error) return r;
+      cacheTick();
+      if (cacheJob && !cacheJob.finished) return { error: 'A cache is being cleared. Wait for it to finish.' };
+      cacheJob = { start: Date.now(), tool, options: options || {}, items: items || [], finished: false };
+      cacheLast = { running: true, tool, overflow: null, done: false, error: null, started_at: now(), result: null };
+      return { started: true, tool, commands: r.cmds };
+    },
+    async caches_progress() { await wait(40); cacheTick(); return { ...cacheLast }; },
+    async caches_overflow_answer() { await wait(50); return { error: 'Linis isn\'t waiting for an answer any more.' }; },
     async overview() {
       await wait(200);
       const by = { high: { count: 0, bytes: 0 }, medium: { count: 0, bytes: 0 }, low: { count: 0, bytes: 0 } };
@@ -253,6 +544,9 @@
           { path: 'C:\\Windows\\SoftwareDistribution', size: 3.1 * GB, hint: 'Windows Update files' },
         ],
         screens: (({ analyzed, total, suggested, suggested_bytes }) => ({ analyzed, total, suggested, suggested_bytes }))(shotsStatus()),
+        temp: tempPlan ? { old_bytes: tempPlan.totals.old_bytes, total_bytes: tempPlan.totals.total_bytes, days: tempPlan.days, when: tempPlan.created_at, from: 'plan' }
+          : { old_bytes: 0, total_bytes: 0, days: 7, when: null, from: null },
+        caches: cachesListed ? { total: caches.filter(c => c.available).reduce((a, c) => a + c.size, 0), tools: caches.filter(c => c.available && c.size).length, when: now() } : null,
       };
     },
     // ---- screenshots
@@ -484,7 +778,18 @@
       }
       if (t.includes('python')) return { ...base, text: '**Python 3.14.3 (64-bit)** is a programming tool. Your code projects may use it. I\'ll ask you to type its exact name first.', pending_action: { kind: 'remove_app', app: 'Python 3.14.3 (64-bit)', target: null, summary: 'Removing Python 3.14.3 (64-bit)…', needs_typed_name: true } };
       if (t.includes('remove') || t.includes('delete capcut')) return { ...base, text: 'OK — I\'ll open the removal steps for **CapCut**.', pending_action: { kind: 'remove_app', app: 'CapCut', target: null, summary: 'Removing CapCut…' } };
-      if (t.includes('temp')) return { ...base, text: 'Temporary files are in `AppData\\Local\\Temp` (3.3 GB).', pending_action: { kind: 'open', app: null, target: 'ms-settings:storagesense', summary: 'Open Storage Sense in Settings' } };
+      if (t.includes('temp')) {
+        const days = /3 days?/.test(t) ? 3 : /30 days?/.test(t) ? 30 : /not in use/.test(t) ? 0 : 7;
+        const destination = /recycle/.test(t) ? 'recycle' : 'permanent';
+        return { ...base, text: `I'll scan your Temp folder for files ${days ? 'older than ' + days + ' days' : 'not in use'} and show you the list first. Nothing is deleted until you press the red button.`,
+          pending_action: { kind: 'temp_clean', app: null, target: null, summary: `Old temp files: ${days ? 'older than ' + days + ' days' : 'everything not in use'}, ${destination === 'recycle' ? 'to the Recycle Bin' : 'deleted permanently'}`, options: { days, destination } } };
+      }
+      if (t.includes('ollama') || t.includes('docker') || t.includes('cache')) {
+        const docker = t.includes('docker');
+        const o = docker ? { tools: ['docker'], docker_all: t.includes('prune') || t.includes('all') } : t.includes('ollama') ? { tools: ['ollama'], models: ['llama3.1:8b'] } : { tools: ['npm'] };
+        return { ...base, text: `I can clear that with the tool's own command. I'll show you the exact command first.`,
+          pending_action: { kind: 'cache_clear', app: null, target: null, summary: `Clear ${o.tools[0]}${o.models ? ' (' + o.models.join(', ') + ')' : ''}`, options: o } };
+      }
       if (t.includes('clean')) return { ...base, text: 'I found **6.3 GB** Linis can prove is safe:\n- an old Windows ISO (6.2 GB)\n- a duplicate Zoom installer\n\nI can tick the proven ones for you.', pending_action: { kind: 'quick', app: null, target: null, summary: 'Tick 2 proven files (6.3 GB)' } };
       if (t.includes('video')) return { ...base, text: 'That file looks risky to tick.', overrides: [{ id: 5, name: 'video-render-old.mp4', evidence: ['Linis\'s proof is weak (low confidence)', 'personal file (video) — Linis never picks these on its own'] }] };
       return { ...base, text: 'Most of your space is in **Videos** (61 GB) and **Steam** games (40 GB).\nEscaping test: <img src=x onerror=alert(1)> stays as text.',

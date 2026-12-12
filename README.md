@@ -8,10 +8,10 @@ It finds what you can safely remove, explains **why**, and lets you decide. See 
 - **Coding projects are untouchable.** Every folder with `.git` (and every code folder) is protected. No command can delete from it.
 - **Read-only until you say so.** `scan`, `status`, `files` and the other "Look" commands never change anything.
 - **Review first, then confirm.** Nothing is deleted until you tick it, run `linis clean` and answer **y**. Big batches need the file count typed.
-- **Recycle Bin first, with Undo.** `linis undo` restores the last cleanup. Cleaning files never deletes permanently, and refuses a file that wouldn't fit in the bin. The only permanent deletes are ones you type `delete` for: app leftovers too big for the bin, and emptying Linis's own items from the bin.
+- **Recycle Bin first, with Undo.** `linis undo` restores the last cleanup. Cleaning files never deletes permanently, and refuses a file that wouldn't fit in the bin. The only permanent deletes are ones you type `delete` for (app leftovers too big for the bin, emptying Linis's own items from the bin), and old temporary files, which you confirm with a button that shows the size and says it can't be undone.
 - **Re-checked at the last second.** A file that changed after the scan, a file now inside a project, or a duplicate whose kept copy is gone or different is dropped from the batch.
 - **Everything related to programming is protected, anywhere.** Source and config files (`.py`, `.js`, `.html`, `.json`, `.sql`, `.ipynb` ...) and the setup files of developer tools (Python, Node, Git, JDK, VS Code, JetBrains IDEs, databases, Docker ...) can't be marked, moved or deleted. Parts of saved web pages are the exception.
-- **Never touched:** Windows, Program Files, AppData, dotfolders (`.ssh`, `.git` …), secrets (`.env`, keys, password vaults) and cloud-only OneDrive files.
+- **Never touched:** Windows, Program Files, AppData (except old Temp files and developer caches, below, when you choose), dotfolders (`.ssh`, `.git` …), secrets (`.env`, keys, password vaults) and cloud-only OneDrive files.
 - **Local only.** Nothing is uploaded.
 
 ## Install (Windows app)
@@ -162,7 +162,32 @@ The text read from your screenshots can be private. It stays in Linis's local da
 
 `linis storage` measures the whole drive and explains the big items in plain words: Temp files, app caches, game data, Windows, installed apps. It is **read-only** (sizes and dates only, no file contents are read) and shows space really used on disk, so sparse files such as Google Play Games' disk image aren't over-counted. The first run takes about 2 minutes; the report is saved and reused for a day (`--refresh` measures again). Look inside any folder with `linis storage --in <folder>`: every subfolder and file with its size, a one-line summary of what's inside (file types, how old, a peek at documents) and whether Linis can clean it (`--all` lists everything).
 
-Linis does not clean AppData itself (apps keep settings there). The report points to Windows' own tools instead, such as Settings > System > Storage > Temporary files.
+Linis does not clean the rest of AppData (apps keep settings there). For Temp and developer caches, see below.
+
+## Temporary files and developer caches (v1.1)
+
+Programs leave installers, update copies and unpacked files in Temp and never clean up. **You choose what, when and how**; Linis gives defaults and only blocks what is truly unsafe.
+
+```powershell
+linis temp                         # read-only: what is old, what is new, what is in use, biggest sources
+linis temp --days 30               # or --all-not-in-use
+linis temp clean                   # asks y/N, then deletes permanently (they are throw-away files)
+linis temp clean --recycle --exclude "C:\Users\me\AppData\Local\Temp\keep"
+linis temp --set older_days=3      # destination=recycle, windows=true, auto=weekly
+linis temp never add <folder>      # never touch this folder
+linis caches                       # npm, pnpm, yarn, pip, NuGet, Gradle, Docker, Ollama, Hugging Face
+linis caches clear npm             # runs `npm cache clean --force` after your y
+linis caches clear ollama llama3.1:8b
+```
+
+In the desktop app it's the top of the **Clean** page: pick the age and destination, scan, untick what you want to keep, then **Delete N GB**.
+
+- Old means nothing inside changed or arrived after the cutoff (7 days by default). A folder with some new files is split: only its old parts are offered.
+- Anything in use is skipped: a program running from the folder, a folder named like a running program, a file a program has open. Locked files are left and reported.
+- Links and junctions are never followed. Every item is checked again right before it is deleted. Linis's own data is never touched.
+- Permanent is the default because Temp files are throw-away and the Recycle Bin (27 GB here) frees no space until emptied. Choose the Recycle Bin if you prefer; Linis asks before deleting anything that doesn't fit.
+- `C:\Windows\Temp` only if you turn it on (Windows asks for admin). Weekly auto-clean is off by default; when on, it is one Task Scheduler task (`\Linis\Temp clean`) using your saved settings, and turning it off removes it.
+- Caches are cleared only by the tool's own command, shown before you say yes. Docker's images and volumes only if you tick them. Docker Desktop's disk file doesn't shrink by itself: use Docker Desktop > Troubleshoot > Clean / Purge data.
 
 ## Optional: AI summaries (local)
 
