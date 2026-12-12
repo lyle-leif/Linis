@@ -10,6 +10,7 @@ Read-only on your files. Screenshots are personal: nothing is ever ticked for yo
 
 from __future__ import annotations
 
+import re
 import signal
 import sqlite3
 import threading
@@ -113,6 +114,11 @@ def analyze_flow(ctx, conn: sqlite3.Connection, *, vision: bool = True, limit: i
     return res
 
 
+def _short_why(why: str) -> str:
+    """Why a picture couldn't be read, without the full path in it (cutting that mid-way read badly)."""
+    return re.sub(r" *'[^']*[\\/][^']*'", "", why)[:80]
+
+
 def summary(ctx, conn: sqlite3.Connection, res: screens.AnalyzeResult | None = None, *, vision: bool = True) -> None:
     rows = screens.listing(conn)
     sugs = actions.screen_suggestions(conn)
@@ -156,7 +162,7 @@ def summary(ctx, conn: sqlite3.Connection, res: screens.AnalyzeResult | None = N
                           f"[title]{PULL_HINT}[/] (about 3 GB, runs on this laptop), then run [title]linis screens "
                           "--redo[/].")
         for path, why in res.failed[:5]:
-            console.print(f"  [muted]couldn't read[/] {escape(Path(path).name)} [muted]({escape(why[:80])})[/]")
+            console.print(f"  [muted]couldn't read[/] {escape(Path(path).name)} [muted]({escape(_short_why(why))})[/]")
     console.print("[muted]Nothing was changed. Details:[/] linis screens show <name>  [muted]Find:[/] "
                   "linis screens find <words>")
 

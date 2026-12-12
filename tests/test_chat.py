@@ -111,3 +111,16 @@ def test_tables_print_paths_exactly(sandbox, fake):
     r = run(sandbox, "do", "what's inside temp")
     assert "VSTelem\\ " in r.output or "VSTelem\\\n" in r.output or "VSTelem\\" in r.output
     assert "VSTelem\\\\" not in r.output and "[x] a.txt" in r.output
+
+
+def test_chat_exit_without_the_slash_leaves(sandbox, fake):
+    a = fake()
+    r = run(sandbox, "chat", input="exit\nwhat is taking space?\n/exit\n")
+    assert r.exit_code == 0 and a.asked == []          # left before the question reached the AI
+
+
+def test_unreadable_screenshot_reason_has_no_cut_off_path():
+    from linis.cli.screens_cmd import _short_why
+
+    assert _short_why("cannot identify image file 'C:\\Users\\A B\\x.png'") == "cannot identify image file"
+    assert _short_why("vision: timed out") == "vision: timed out"

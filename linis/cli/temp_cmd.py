@@ -397,7 +397,7 @@ def clear_flow(ctx, conn, tool: str, *, docker_all: bool = False, models: list[s
     try:
         cmds = dev_caches.commands_for(tool, options, items, caches=found)
     except ValueError as e:
-        console.print(f"[warn]{escape(str(e))}[/] [muted]Nothing changed.[/]")
+        console.print(f"[warn]{escape(str(e).rstrip('.'))}.[/] [muted]Nothing changed.[/]")
         rows = [c for c in found if c.tool == tool and c.items]
         for c in rows:
             names = ", ".join(i.name for i in c.items) or "none"

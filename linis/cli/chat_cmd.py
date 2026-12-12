@@ -325,6 +325,8 @@ def chat() -> None:
             break
         if not text:
             continue
+        if text.lower() in ("exit", "quit"):     # typed without the slash, it still means leave
+            break
         if text.startswith("/"):
             if getattr(agent, "memory", None) is not None:
                 agent.memory.offer = None     # a slash command cancels any open offer (S19)

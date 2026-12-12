@@ -210,11 +210,11 @@ def refresh_detailed(
                 if folder is not None:
                     ov = summarize.zip_overview(f["path"]) or {}
                     rel = folder.name
-                    add(f, "high", "archive", f"Every file inside is already extracted in .\\{rel}\\",
+                    add(f, "high", "archive", f"Every file inside is already extracted in .\\{rel}",
                         summary=f"ZIP · {ov.get('files', '?')} files"
                                 + (f", mostly {ov['top_ext']}" if ov.get("top_ext") else "")
                                 + (f" · looks like {ov['kind']}" if ov.get("kind") else "")
-                                + f" · already extracted to .\\{rel}\\")
+                                + f" · already extracted to .\\{rel}")
             else:
                 sibling = Path(f["path"]).with_suffix("")
                 if sibling.is_dir():
