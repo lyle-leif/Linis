@@ -48,93 +48,133 @@ Add `--help` to any command for all its options.
 
 ### Look (changes nothing)
 
-| Command | What it does |
-|---|---|
-| `linis scan` | Scan Downloads, Desktop, Documents, Pictures and Videos |
-| `linis status` | Disk use, what can be cleaned, protected projects |
-| `linis files [--type installer] [--sort size]` | Suggestions, each with an ID and a reason |
-| `linis show <id>` | Everything about one file, with a preview |
-| `linis explain <id>` | Ask the local AI what a file is for |
-| `linis dupes` | Identical files |
-| `linis projects` | Your protected code projects |
-| `linis storage [--in <folder>]` | Where your disk space went |
-| `linis watch [--once]` | Watch Downloads and say what can go |
+<table>
+<thead>
+<tr><th align="left" width="450">Command</th><th align="left" width="550">What it does</th></tr>
+</thead>
+<tbody>
+<tr><td><code>linis scan</code></td><td>Scan Downloads, Desktop, Documents, Pictures and Videos</td></tr>
+<tr><td><code>linis status</code></td><td>Disk use, what can be cleaned, protected projects</td></tr>
+<tr><td><code>linis files [--type installer] [--sort size]</code></td><td>Suggestions, each with an ID and a reason</td></tr>
+<tr><td><code>linis show &lt;id&gt;</code></td><td>Everything about one file, with a preview</td></tr>
+<tr><td><code>linis explain &lt;id&gt;</code></td><td>Ask the local AI what a file is for</td></tr>
+<tr><td><code>linis dupes</code></td><td>Identical files</td></tr>
+<tr><td><code>linis projects</code></td><td>Your protected code projects</td></tr>
+<tr><td><code>linis storage [--in &lt;folder&gt;]</code></td><td>Where your disk space went</td></tr>
+<tr><td><code>linis watch [--once]</code></td><td>Watch Downloads and say what can go</td></tr>
+</tbody>
+</table>
 
 ### Choose
 
-| Command | What it does |
-|---|---|
-| `linis quick` | Tick the high-confidence items and review them |
-| `linis browse [folder]` | Full-screen file browser for ticking |
-| `linis review [--ai]` | Checklist of everything ticked |
-| `linis mark <id…>` / `linis unmark <id…>` | Tick or untick |
-| `linis keep <id…>` / `linis keep --pattern "*.psd"` | Never suggest these again |
+<table>
+<thead>
+<tr><th align="left" width="450">Command</th><th align="left" width="550">What it does</th></tr>
+</thead>
+<tbody>
+<tr><td><code>linis quick</code></td><td>Tick the high-confidence items and review them</td></tr>
+<tr><td><code>linis browse [folder]</code></td><td>Full-screen file browser for ticking</td></tr>
+<tr><td><code>linis review [--ai]</code></td><td>Checklist of everything ticked</td></tr>
+<tr><td><code>linis mark &lt;id…&gt;</code> / <code>linis unmark &lt;id…&gt;</code></td><td>Tick or untick</td></tr>
+<tr><td><code>linis keep &lt;id…&gt;</code> / <code>linis keep --pattern "*.psd"</code></td><td>Never suggest these again</td></tr>
+</tbody>
+</table>
 
 ### Act
 
-| Command | What it does |
-|---|---|
-| `linis clean [--dry-run]` | Move ticked files to the Recycle Bin |
-| `linis undo [batch]` / `linis history` | Restore, and see past cleanups |
-| `linis move <id> <folder>` | Move a file instead of cleaning it |
-| `linis bin` | Uninstall leftovers still in the Recycle Bin |
-| `linis bin empty --linis-only` | Permanently delete only what Linis put there |
+<table>
+<thead>
+<tr><th align="left" width="450">Command</th><th align="left" width="550">What it does</th></tr>
+</thead>
+<tbody>
+<tr><td><code>linis clean [--dry-run]</code></td><td>Move ticked files to the Recycle Bin</td></tr>
+<tr><td><code>linis undo [batch]</code> / <code>linis history</code></td><td>Restore, and see past cleanups</td></tr>
+<tr><td><code>linis move &lt;id&gt; &lt;folder&gt;</code></td><td>Move a file instead of cleaning it</td></tr>
+<tr><td><code>linis bin</code></td><td>Uninstall leftovers still in the Recycle Bin</td></tr>
+<tr><td><code>linis bin empty --linis-only</code></td><td>Permanently delete only what Linis put there</td></tr>
+</tbody>
+</table>
 
 ### Temporary files and developer caches
 
-| Command | What it does |
-|---|---|
-| `linis temp [--days 30]` | See what is old, new or in use |
-| `linis temp clean [--recycle]` | Delete old temporary files |
-| `linis temp never add <folder>` | Never touch this folder |
-| `linis temp --set auto=weekly` | Clean Temp every week |
-| `linis caches` | Sizes of npm, pnpm, yarn, pip, NuGet, Gradle, Docker, Ollama and Hugging Face caches |
-| `linis caches clear <tool>` | Clear one with its own command |
+<table>
+<thead>
+<tr><th align="left" width="450">Command</th><th align="left" width="550">What it does</th></tr>
+</thead>
+<tbody>
+<tr><td><code>linis temp [--days 30]</code></td><td>See what is old, new or in use</td></tr>
+<tr><td><code>linis temp clean [--recycle]</code></td><td>Delete old temporary files</td></tr>
+<tr><td><code>linis temp never add &lt;folder&gt;</code></td><td>Never touch this folder</td></tr>
+<tr><td><code>linis temp --set auto=weekly</code></td><td>Clean Temp every week</td></tr>
+<tr><td><code>linis caches</code></td><td>Sizes of npm, pnpm, yarn, pip, NuGet, Gradle, Docker, Ollama and Hugging Face caches</td></tr>
+<tr><td><code>linis caches clear &lt;tool&gt;</code></td><td>Clear one with its own command</td></tr>
+</tbody>
+</table>
 
 ### Apps
 
-| Command | What it does |
-|---|---|
-| `linis apps` | Apps by the space they really use |
-| `linis apps show <name>` | Where an app keeps its data |
-| `linis apps uninstall <name>` | Run its uninstaller, then recycle the leftovers |
-| `linis apps uninstall <name> --cache-only` | Only clear its cache |
-| `linis apps uninstall <name> --force` | For when its own uninstaller fails |
+<table>
+<thead>
+<tr><th align="left" width="450">Command</th><th align="left" width="550">What it does</th></tr>
+</thead>
+<tbody>
+<tr><td><code>linis apps</code></td><td>Apps by the space they really use</td></tr>
+<tr><td><code>linis apps show &lt;name&gt;</code></td><td>Where an app keeps its data</td></tr>
+<tr><td><code>linis apps uninstall &lt;name&gt;</code></td><td>Run its uninstaller, then recycle the leftovers</td></tr>
+<tr><td><code>linis apps uninstall &lt;name&gt; --cache-only</code></td><td>Only clear its cache</td></tr>
+<tr><td><code>linis apps uninstall &lt;name&gt; --force</code></td><td>For when its own uninstaller fails</td></tr>
+</tbody>
+</table>
 
 ### Big Windows files
 
 These use Windows' own commands, shown before you confirm.
 
-| Command | What it does |
-|---|---|
-| `linis system` | Sizes and what you can do |
-| `linis system hibernate off` / `reduced` / `on` | Free or restore the hibernation file |
-| `linis system compact <disk>` | Shrink a WSL or Docker disk |
-| `linis system wsl-shutdown` | Stop WSL so its disk can be compacted |
-| `linis system update-cleanup` / `update-downloads` | Windows Update leftovers |
-| `linis system delivery-cache` | Delivery Optimization cache |
-| `linis system reserved off` / `on`, `restore-points` | Reserved storage and restore points |
+<table>
+<thead>
+<tr><th align="left" width="450">Command</th><th align="left" width="550">What it does</th></tr>
+</thead>
+<tbody>
+<tr><td><code>linis system</code></td><td>Sizes and what you can do</td></tr>
+<tr><td><code>linis system hibernate off</code> / <code>reduced</code> / <code>on</code></td><td>Free or restore the hibernation file</td></tr>
+<tr><td><code>linis system compact &lt;disk&gt;</code></td><td>Shrink a WSL or Docker disk</td></tr>
+<tr><td><code>linis system wsl-shutdown</code></td><td>Stop WSL so its disk can be compacted</td></tr>
+<tr><td><code>linis system update-cleanup</code> / <code>update-downloads</code></td><td>Windows Update leftovers</td></tr>
+<tr><td><code>linis system delivery-cache</code></td><td>Delivery Optimization cache</td></tr>
+<tr><td><code>linis system reserved off</code> / <code>on</code>, <code>restore-points</code></td><td>Reserved storage and restore points</td></tr>
+</tbody>
+</table>
 
 ### Screenshots and assistant (local AI)
 
-| Command | What it does |
-|---|---|
-| `linis screens` | Read and tag your screenshots; suggest only the safe ones |
-| `linis screens find <words>` | Search them |
-| `linis screens forget` | Erase what was read from them |
-| `linis chat` | Ask about your files; type `exit` to leave |
-| `linis do "clean my downloads"` | Give the assistant one job |
+<table>
+<thead>
+<tr><th align="left" width="450">Command</th><th align="left" width="550">What it does</th></tr>
+</thead>
+<tbody>
+<tr><td><code>linis screens</code></td><td>Read and tag your screenshots; suggest only the safe ones</td></tr>
+<tr><td><code>linis screens find &lt;words&gt;</code></td><td>Search them</td></tr>
+<tr><td><code>linis screens forget</code></td><td>Erase what was read from them</td></tr>
+<tr><td><code>linis chat</code></td><td>Ask about your files; type <code>exit</code> to leave</td></tr>
+<tr><td><code>linis do "clean my downloads"</code></td><td>Give the assistant one job</td></tr>
+</tbody>
+</table>
 
 The assistant can look, scan and tick, but it can't delete: you always confirm.
 
 ### Settings
 
-| Command | What it does |
-|---|---|
-| `linis info` / `linis doctor` | Where Linis keeps data; check the optional parts |
-| `linis config rules` / `set <rule> <value>` | Cleanup rules |
-| `linis config folders list` / `add` / `remove` / `reset` | Which folders are scanned |
-| `linis startup on` / `off` / `status` | Start a notify-only tray icon with Windows (off by default) |
+<table>
+<thead>
+<tr><th align="left" width="450">Command</th><th align="left" width="550">What it does</th></tr>
+</thead>
+<tbody>
+<tr><td><code>linis info</code> / <code>linis doctor</code></td><td>Where Linis keeps data; check the optional parts</td></tr>
+<tr><td><code>linis config rules</code> / <code>set &lt;rule&gt; &lt;value&gt;</code></td><td>Cleanup rules</td></tr>
+<tr><td><code>linis config folders list</code> / <code>add</code> / <code>remove</code> / <code>reset</code></td><td>Which folders are scanned</td></tr>
+<tr><td><code>linis startup on</code> / <code>off</code> / <code>status</code></td><td>Start a notify-only tray icon with Windows (off by default)</td></tr>
+</tbody>
+</table>
 
 ## Build from source
 
