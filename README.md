@@ -14,7 +14,32 @@ It finds what you can safely remove, explains **why**, and lets you decide. See 
 - **Never touched:** Windows, Program Files, AppData, dotfolders (`.ssh`, `.git` …), secrets (`.env`, keys, password vaults) and cloud-only OneDrive files.
 - **Local only.** Nothing is uploaded.
 
-## Setup
+## Install (Windows app)
+
+Download `Linis-Setup-1.0.0.exe` from the GitHub release (or build it yourself, below) and run it.
+- Installs for **you only**, in `%LOCALAPPDATA%\Programs\Linis`, with **no admin prompt**.
+- Adds Linis to the Start menu, plus an optional desktop icon.
+- Optionally puts the `linis` command on your PATH. Open a **new** terminal afterwards.
+- Linis isn't code-signed, so Windows SmartScreen may warn the first time: choose **More info → Run anyway**.
+- Uninstall from Windows **Settings → Apps → Installed apps → Linis**. The uninstaller removes only what the installer added: the program folder, the shortcuts, its PATH entry and its startup entry. Your Linis data in `%USERPROFILE%\.linis` (cleanup history, Undo information, settings) stays until you delete it yourself.
+
+Optional parts (the assistant and the Screenshot Analyzer) use [Ollama](https://ollama.com/download) on this laptop. The **Setup** card on the Overview page, or `linis doctor`, shows what's missing and the exact command for it. Linis never downloads them itself.
+
+### Start with Windows (off by default)
+
+Turn it on with the **Start with Windows** switch on the Overview page, the installer's checkbox, the tray menu or `linis startup on`. A tray icon then watches Downloads in the background and shows a Windows notification when something can go: "setup.exe (45 MB) can go: Discord is installed." It **never deletes or ticks anything**: you open Linis and decide. Turn it off with the same switch or `linis startup off`.
+
+### Build the installer yourself
+
+```powershell
+.\.venv\Scripts\python -m pip install -e ".[gui,screens,app]"
+winget install JRSoftware.InnoSetup
+powershell -ExecutionPolicy Bypass -File packaging\build.ps1
+```
+
+The build gives `dist\Linis\` (`Linis.exe` for the window, `linis-cli.exe` for the terminal; the installer adds `bin\linis.cmd` to PATH) and `dist\Linis-Setup-1.0.0.exe`.
+
+## Setup (from source)
 
 ```powershell
 python -m venv .venv
@@ -131,7 +156,7 @@ The text read from your screenshots can be private. It stays in Linis's local da
 
 ## Watch your Downloads
 
-`linis watch` keeps an eye on Downloads **only while that window is open** (no startup entries, nothing runs in the background after you close it). When a download finishes it tells you if it can go: an installer for an app you already have, an exact duplicate, a zip you already extracted, a download stuck half-way, or "you just installed X, its installer can go". It never deletes; `--mark` ticks the proven ones for `linis review` / `linis clean`. `--once` checks once and exits. Ctrl+C stops it.
+`linis watch` keeps an eye on Downloads **only while that window is open**. For background watching, use the opt-in tray (*Start with Windows*, above). When a download finishes it tells you if it can go: an installer for an app you already have, an exact duplicate, a zip you already extracted, a download stuck half-way, or "you just installed X, its installer can go". It never deletes; `--mark` ticks the proven ones for `linis review` / `linis clean`. `--once` checks once and exits. Ctrl+C stops it.
 
 ## Where is my disk space going?
 

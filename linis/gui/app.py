@@ -8,9 +8,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from linis import runtime
 from linis.core.config import Context
 
-WEB = Path(__file__).with_name("web")
+WEB = runtime.resource("gui/web")
+ICON = runtime.resource("gui/assets/linis.ico")
 
 
 def run(ctx: Context, *, debug: bool = False) -> None:
@@ -29,6 +31,10 @@ def run(ctx: Context, *, debug: bool = False) -> None:
                           js_api=api, width=1280, height=820, min_size=(1000, 640),
                           background_color="#000000", text_select=True)
     try:
-        webview.start(debug=debug, private_mode=True)
+        kw = {"icon": str(ICON)} if ICON.is_file() else {}
+        try:
+            webview.start(debug=debug, private_mode=True, **kw)
+        except TypeError:  # older pywebview without icon=
+            webview.start(debug=debug, private_mode=True)
     finally:
         api.close()

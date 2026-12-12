@@ -30,6 +30,15 @@ Sizes are bytes (int). Times are unix seconds (float) or null.
 ```
 `screens` is cheap (no Ollama or OCR check) and falls back to zeros if anything goes wrong.
 
+### Setup and Start with Windows (v1.0)
+- `setup_check()` returns `{"ok": bool, "items": [{"key", "name", "ok", "detail", "fix", "optional"}]}`.
+  - Keys: `ollama`, `chat_model`, `vision_model`, `ocr`, `pillow`.
+  - `fix` is a command such as `ollama pull qwen2.5vl:3b` or a short instruction. It is read-only: nothing is downloaded.
+  - The page caches the result and shows it after the Overview has loaded, so a slow Ollama check never delays the page.
+- `startup_status()` and `startup_set(on)` return `{"enabled", "current", "note"}`.
+  - Only a real `true` (or the string "true") turns it on.
+  - It writes only `HKCU\…\CurrentVersion\Run\Linis` = `"<Linis.exe>" --tray`. Sandbox mode keeps it in memory.
+
 ## Storage
 - `storage_report(refresh=false)` returns `{"created_at", "sections": [{"title", "rows": [{"path", "size", "hint", "estimated"}]}]}`
 - `folder(path)` returns `{"path", "parent", "summary", "size", "items": [{"name", "path", "is_dir", "size", "summary", "can_clean", "estimated"}]}`. Read-only. Folders come first, biggest first.

@@ -196,6 +196,18 @@ code {
   padding: 18px 20px;
   min-width: 0;
 }
+.switch-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; cursor: pointer; }
+.switch { position: relative; flex: none; width: 40px; height: 22px; }
+.switch input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; }
+.switch .knob { position: absolute; inset: 0; border-radius: 999px; background: var(--raised); border: 1px solid var(--border-strong); transition: background .15s; pointer-events: none; }
+.switch .knob::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: var(--muted); transition: transform .15s, background .15s; }
+.switch input:checked + .knob { background: color-mix(in srgb, var(--accent) 35%, transparent); border-color: var(--accent); }
+.switch input:checked + .knob::after { transform: translateX(18px); background: var(--accent); }
+.switch input:focus-visible + .knob { outline: 2px solid var(--focus); outline-offset: 2px; }
+.setup-list { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 8px; }
+.setup-list li { display: flex; gap: 10px; align-items: baseline; }
+.setup-list .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); transform: translateY(-1px); }
+.setup-list li.miss .dot { background: var(--amber); }
 .card-title { font-size: 12.5px; color: var(--muted); font-weight: 500; text-transform: uppercase; letter-spacing: .06em; margin-bottom: 10px; }
 .card .big { font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
 .card .row { display: flex; justify-content: space-between; align-items: center; gap: 10px; }

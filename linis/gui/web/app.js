@@ -553,8 +553,63 @@
         h('div', { class: 'card' }, h('div', { class: 'row' }, h('h2', { text: 'Biggest apps' }), h('button', { class: 'btn ghost small', type: 'button', onclick: () => go('apps') }, 'All apps')),
           (o.top_apps || []).length ? appsList : h('div', { class: 'empty', text: 'Apps haven\'t been measured yet. Open the Apps page.' })),
         h('div', { class: 'card' }, h('div', { class: 'row' }, h('h2', { text: 'Biggest folders' }), h('button', { class: 'btn ghost small', type: 'button', onclick: () => go('storage') }, 'Storage')),
-          (o.top_folders || []).length ? foldersList : h('div', { class: 'empty', text: 'No storage report yet. Open the Storage page.' }))));
+          (o.top_folders || []).length ? foldersList : h('div', { class: 'empty', text: 'No storage report yet. Open the Storage page.' }))),
+      extrasSection());
     updateScanUI();
+  }
+
+  // Setup check (optional AI parts) + Start with Windows. Loaded after the page so Ollama checks never slow it.
+  function extrasSection() {
+    const box = h('div', { class: 'grid cols-2 section', id: 'ov-extras' });
+    loadExtras(box);
+    return box;
+  }
+
+  async function loadExtras(box, recheck) {
+    if (recheck) state.setup = null;
+    const [st, sc] = await Promise.all([call('startup_status'), state.setup ? Promise.resolve(state.setup) : call('setup_check')]);
+    if (sc) state.setup = sc;
+    if (!box.isConnected) return;
+    clear(box, startupCard(st), sc ? setupCard(sc, box) : null);
+  }
+
+  function startupCard(st) {
+    const on = !!(st && st.enabled);
+    const input = h('input', { type: 'checkbox', id: 'startup-switch', role: 'switch', 'aria-checked': String(on) });
+    input.checked = on;
+    input.onchange = async () => {
+      input.disabled = true;
+      const r = await call('startup_set', input.checked);
+      input.disabled = false;
+      if (!r) { input.checked = !input.checked; return; }
+      input.checked = !!r.enabled;
+      input.setAttribute('aria-checked', String(!!r.enabled));
+      toast(r.enabled ? 'Linis will start with Windows and watch Downloads in the tray. It only tells you what can go.' : 'Linis won\'t start with Windows any more.', 'ok', 6500);
+    };
+    return h('div', { class: 'card' },
+      h('div', { class: 'card-title', text: 'Settings' }),
+      h('label', { class: 'switch-row', for: 'startup-switch' },
+        h('span', {}, h('b', { text: 'Start with Windows' }),
+          h('span', { class: 'sub', style: { display: 'block' }, text: 'A tray icon watches Downloads and tells you when something can go. It never deletes or ticks anything.' })),
+        h('span', { class: 'switch' }, input, h('span', { class: 'knob', 'aria-hidden': 'true' }))),
+      st && st.note ? h('div', { class: 'scan-state', text: st.note }) : null);
+  }
+
+  function setupCard(sc, box) {
+    const items = sc.items || [];
+    const missing = items.filter(i => !i.ok);
+    return h('div', { class: 'card' },
+      h('div', { class: 'row' },
+        h('div', { class: 'card-title', style: { margin: 0 }, text: 'Setup' }),
+        h('button', { class: 'btn ghost small', type: 'button', onclick: () => loadExtras(box, true) }, 'Check again')),
+      missing.length
+        ? h('ul', { class: 'setup-list' }, items.map(i => h('li', { class: i.ok ? 'ok' : 'miss' },
+            h('span', { class: 'dot', 'aria-hidden': 'true' }),
+            h('span', { style: { minWidth: 0 } },
+              h('b', { text: i.name }), h('span', { class: 'muted', text: ' · ' + i.detail }),
+              !i.ok && i.fix ? h('span', { class: 'sub', style: { display: 'block' } }, /^(ollama|pip) /.test(i.fix) ? h('code', { text: i.fix }) : i.fix) : null))))
+        : h('div', { style: { marginTop: '10px' } }, h('b', { text: 'Everything is ready.' }), h('span', { class: 'muted', text: ' The local AI, the screenshot model and Windows text recognition were all found.' })),
+      h('div', { class: 'scan-state', text: 'Cleaning never needs these. They power the assistant and the Screenshot Analyzer, on this laptop only.' }));
   }
 
   function screensOverviewCard(s) {

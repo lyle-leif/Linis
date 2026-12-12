@@ -46,7 +46,10 @@ def _f(path: str | os.PathLike[str]) -> str:
 class Api:
     def __init__(self, ctx: Context, *, opener: Callable[[str], None] | None = None,
                  uninstall_kwargs: dict | None = None, force_kwargs: dict | None = None,
-                 screens_kwargs: dict | None = None) -> None:
+                 screens_kwargs: dict | None = None, setup_kwargs: dict | None = None,
+                 startup_reg=None) -> None:
+        self._setup_kwargs = dict(setup_kwargs or {})
+        self._startup_reg = startup_reg
         self._ctx = ctx
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="linis-gui")
         self._conn = None
@@ -538,6 +541,35 @@ class Api:
     def _sc_set(self, **kw) -> None:
         with self._sc_lock:
             self._sc.update(kw)
+
+    # ------------------------------------------------------------------ setup / start with Windows
+    def setup_check(self) -> dict:
+        """What the optional AI parts need (Ollama, models, OCR), with the exact command to fix each.
+        Read-only: nothing is downloaded."""
+        def go():
+            from linis.core import setup_check
+
+            return setup_check.check(self.conn, **self._setup_kwargs)
+        return self._run(go)
+
+    def startup_status(self) -> dict:
+        def go():
+            from linis.core import startup
+
+            s = startup.status(self._ctx, reg=self._startup_reg)
+            return {"enabled": s.enabled, "current": s.current, "note": s.note}
+        return self._run(go)
+
+    def startup_set(self, on: bool) -> dict:
+        """Start with Windows on/off: the tray icon that watches Downloads and only notifies (S18)."""
+        on = on is True or str(on).lower() == "true"
+
+        def go():
+            from linis.core import startup
+
+            s = startup.set_enabled(self._ctx, on, reg=self._startup_reg)
+            return {"enabled": s.enabled, "current": s.current, "note": s.note}
+        return self._run(go)
 
     def screens_status(self) -> dict:
         def go():

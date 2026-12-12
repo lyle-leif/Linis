@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "linis"
-version = "0.9.0"
+version = "1.0.0"
 description = "Linis — a local, safety-first cleanup tool for a Windows developer laptop."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -19,7 +19,8 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
-gui = ["pywebview>=5"]
+gui = ["pywebview>=5", "pystray>=0.19"]
+app = ["pyinstaller>=6"]
 screens = ["pillow>=11", "winrt-runtime", "winrt-Windows.Media.Ocr", "winrt-Windows.Graphics.Imaging",
            "winrt-Windows.Storage", "winrt-Windows.Storage.Streams", "winrt-Windows.Foundation",
            "winrt-Windows.Globalization"]
@@ -31,7 +32,7 @@ linis = "linis.cli.main:run"
 include = ["linis*"]
 
 [tool.setuptools.package-data]
-"linis.gui" = ["web/*", "API.md"]
+"linis.gui" = ["web/*", "assets/*", "API.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

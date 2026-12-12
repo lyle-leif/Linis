@@ -609,11 +609,9 @@ def _default_elevate(ctx: Context, reg):
         return run_in_process
 
     def elevate(job: str) -> int:
-        exe = sys.executable
-        w = os.path.join(os.path.dirname(exe), "pythonw.exe")
-        if os.path.basename(exe).lower() == "python.exe" and os.path.isfile(w):
-            exe = w
-        return apps._shell_run([exe, "-m", "linis.core.force_helper", job], verb="runas")
+        from linis import runtime
+
+        return apps._shell_run(runtime.self_argv("--force-helper", job), verb="runas")
     return elevate
 
 

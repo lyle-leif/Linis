@@ -42,11 +42,19 @@ def get_ctx() -> Context:
     return state.ctx
 
 
+def _print_version(v: bool) -> None:
+    if v:
+        console.print(f"Linis {__version__}")
+        raise typer.Exit()
+
+
 @app.callback()
 def main(
     sandbox: Optional[str] = typer.Option(
         None, "--sandbox", envvar="LINIS_SANDBOX", help="Run against a fake home folder."
     ),
+    version: bool = typer.Option(False, "--version", help="Print the version and exit.", is_eager=True,
+                                 callback=lambda v: _print_version(v)),
 ) -> None:
     try:
         state.ctx = make_context(sandbox)
@@ -132,6 +140,10 @@ def gui_cmd(debug: bool = typer.Option(False, "--debug", help="Open the develope
 
 
 from .bin_cmd import bin_app  # noqa: E402
+from .startup_cmd import doctor, startup_app  # noqa: E402
+
+app.add_typer(startup_app, name="startup", rich_help_panel=SETTINGS)
+app.command(rich_help_panel=SETTINGS)(doctor)
 
 app.add_typer(bin_app, name="bin", rich_help_panel=ACT)
 app.registered_commands[0].rich_help_panel = SETTINGS  # info

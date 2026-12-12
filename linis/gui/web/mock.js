@@ -219,7 +219,21 @@
     return { ...base, program_folder: prog, items, needs_admin: true, total: items.reduce((x, i) => x + i.size, 0), too_big: tooBig };
   };
 
+  let startupOn = false;
   const api = {
+    async setup_check() {
+      await wait(400);
+      const items = [
+        { key: 'ollama', name: 'Ollama (local AI)', ok: true, detail: 'Running, version 0.40.21.', fix: '' },
+        { key: 'chat_model', name: 'Chat model', ok: true, detail: 'qwen2.5:7b is installed.', fix: '' },
+        { key: 'vision_model', name: 'Screenshot model', ok: false, detail: 'Screenshots get only their text read, without a picture description.', fix: 'ollama pull qwen2.5vl:3b' },
+        { key: 'ocr', name: 'Windows text recognition', ok: true, detail: 'Available (offline).', fix: '' },
+        { key: 'pillow', name: 'Image tools', ok: true, detail: 'Ready.', fix: '' },
+      ];
+      return { ok: items.every(i => i.ok), items };
+    },
+    async startup_status() { await wait(80); return { enabled: startupOn, current: startupOn, note: '' }; },
+    async startup_set(on) { await wait(150); startupOn = !!on; return { enabled: startupOn, current: startupOn, note: '' }; },
     async overview() {
       await wait(200);
       const by = { high: { count: 0, bytes: 0 }, medium: { count: 0, bytes: 0 }, low: { count: 0, bytes: 0 } };
