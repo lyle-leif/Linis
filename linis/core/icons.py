@@ -69,6 +69,27 @@ def _best_exe(folder: str, name: str) -> str | None:
         return None
 
 
+def display_icon_from_registry(reg_key: str) -> str:
+    """The DisplayIcon value of an uninstall entry (``HKLM\\...\\Uninstall\\X``), read only. "" if none.
+
+    Used for apps lists saved before Linis kept the icon."""
+    if os.name != "nt" or not reg_key:
+        return ""
+    import winreg
+    hive_name, _, sub = str(reg_key).partition("\\")
+    hive = {"HKLM": winreg.HKEY_LOCAL_MACHINE, "HKEY_LOCAL_MACHINE": winreg.HKEY_LOCAL_MACHINE,
+            "HKCU": winreg.HKEY_CURRENT_USER, "HKEY_CURRENT_USER": winreg.HKEY_CURRENT_USER}.get(hive_name.upper())
+    if hive is None or not sub:
+        return ""
+    for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+        try:
+            with winreg.OpenKey(hive, sub, 0, winreg.KEY_READ | view) as k:
+                return str(winreg.QueryValueEx(k, "DisplayIcon")[0] or "").strip()
+        except OSError:
+            continue
+    return ""
+
+
 def app_source(display_icon: str, install_location: str, name: str) -> tuple[str, int] | None:
     src = parse_display_icon(display_icon)
     if src and os.path.isfile(src[0]):

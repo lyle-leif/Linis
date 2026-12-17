@@ -121,3 +121,22 @@ def test_icons_api_only_folders_linis_listed(ctx):
         assert a.icons("app", ["No such app"]) == {"icons": {"No such app": None}}
     finally:
         a.close()
+
+
+@windows
+def test_display_icon_from_registry_reads_only_and_never_fails():
+    assert icons.display_icon_from_registry("") == ""
+    assert icons.display_icon_from_registry("BOGUS\\Software\\x") == ""
+    assert icons.display_icon_from_registry("HKLM") == ""
+    assert icons.display_icon_from_registry("HKCU\\Software\\Linis-test-no-such-key-41f3") == ""
+
+
+def test_sandbox_app_icon_never_reads_the_registry(ctx, monkeypatch):
+    called = []
+    monkeypatch.setattr(icons, "display_icon_from_registry", lambda k: called.append(k) or "")
+    a = Api(ctx, opener=lambda t: None)
+    try:
+        app = apps.App(name="X", reg_key="HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\X")
+        assert a._app_icon(app) is None and called == []
+    finally:
+        a.close()

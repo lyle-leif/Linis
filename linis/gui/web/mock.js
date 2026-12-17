@@ -180,7 +180,8 @@
     const base = H + '\\AppData\\Local\\' + name.replace(/\s+/g, '');
     const work = name === 'CapCut' ? [{ path: H + '\\AppData\\Local\\CapCut\\User Data\\Projects', size: 2.4 * GB }] : [];
     return {
-      name: a.name, total: a.total, program: a.program, data: a.data, protected: a.protected, hint: a.hint,
+      name: a.name, publisher: a.publisher, version: a.version,
+      total: a.total, program: a.program, data: a.data, protected: a.protected, hint: a.hint,
       can_uninstall: a.can_uninstall, install_location: 'C:\\Program Files\\' + name, work,
       dev_tool: a.dev_tool, hard_block: a.hard_block, can_force: a.can_force, has_uninstaller: a.has_uninstaller,
       targets: [

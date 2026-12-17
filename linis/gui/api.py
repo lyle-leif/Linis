@@ -360,7 +360,10 @@ class Api:
         return Path(p).as_uri() if p else None
 
     def _app_icon(self, a: apps.App) -> str | None:
-        src = icons.app_source(a.icon, a.install_location, a.name)
+        display = a.icon
+        if not display and a.reg_key and not self._ctx.sandbox:   # a list saved before Linis kept the icon
+            display = icons.display_icon_from_registry(a.reg_key)
+        src = icons.app_source(display, a.install_location, a.name)
         return self._uri(icons.app_icon(self._ctx, *src)) if src else None
 
     def icons(self, kind: str, keys: list[str]) -> dict:
@@ -434,7 +437,8 @@ class Api:
             rep, a = self._app(name)
             targets = apps.removal_targets(self._ctx, a, report=rep)
             cache = apps.removal_targets(self._ctx, a, cache_only=True, report=rep)
-            return {"name": a.name, "total": a.total, "program": a.install_size, "data": a.data_size,
+            return {"name": a.name, "publisher": a.publisher, "version": a.version,
+                    "total": a.total, "program": a.install_size, "data": a.data_size,
                     "protected": a.protected, "hint": a.hint, "can_uninstall": a.can_uninstall,
                     "install_location": a.install_location,
                     "work": [{"path": w, "size": s} for lo in targets if lo.ok for w, s in lo.work],
