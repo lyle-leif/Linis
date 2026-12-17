@@ -129,6 +129,45 @@
   };
   const icon = (name, cls = '') => h('span', { class: `ico ${cls}`, html: ICON[name] });
 
+  /* Real icons: Python reads them from Windows (the app's own icon, the folder's shell icon)
+   * and hands back file URIs. Until one arrives, or if there is none, a glyph or letter shows. */
+  function setTileIcon(t, uri) {
+    if (!uri) return;
+    const im = h('img', { src: uri, alt: '', draggable: 'false' });
+    im.onload = () => { t.classList.add('img'); t.replaceChildren(im); };
+  }
+
+  /** An icon tile. fb: { glyph: 'folder' } or { letter: 'S' }. kind + key: fetch the real icon later. */
+  function iconTile(uri, fb = {}, { cls = 'small', kind = null, key = null } = {}) {
+    const t = h('span', { class: `tile ${cls}${fb.letter ? ' letter' : ''}`, 'aria-hidden': 'true' });
+    if (fb.letter) t.textContent = fb.letter; else t.innerHTML = ICON[fb.glyph] || ICON.folder;
+    if (uri) setTileIcon(t, uri);
+    else if (kind && key) { t.dataset.iconKind = kind; t.dataset.iconKey = key; }
+    return t;
+  }
+  const appLetter = name => ({ letter: String(name || '?').trim().charAt(0).toUpperCase() || '?' });
+
+  /** Ask Python once for every tile under root still waiting for its real icon. Never blocks the page. */
+  async function fillIcons(root) {
+    const by = { app: new Map(), folder: new Map() };
+    root.querySelectorAll('[data-icon-key]').forEach(t => {
+      const m = by[t.dataset.iconKind];
+      if (!m) return;
+      if (!m.has(t.dataset.iconKey)) m.set(t.dataset.iconKey, []);
+      m.get(t.dataset.iconKey).push(t);
+    });
+    for (const [kind, m] of Object.entries(by)) {
+      const keys = [...m.keys()];
+      for (let i = 0; i < keys.length; i += 300) {
+        const r = await callRaw('icons', kind, keys.slice(i, i + 300));
+        if (!r || r.error) return;
+        Object.entries(r.icons || {}).forEach(([k, uri]) => (m.get(k) || []).forEach(t => {
+          delete t.dataset.iconKey; setTileIcon(t, uri);
+        }));
+      }
+    }
+  }
+
   // ================================================================== API bridge
   function api() {
     return window.pywebview && window.pywebview.api;
@@ -523,6 +562,43 @@
       h('div', { class: 'ring-text', 'aria-hidden': 'true' }, h('b', { text: `${pct.toFixed(0)}%` }), h('span', { text: 'used' })));
   }
 
+  /* Chart colours come from --c1..--c6 in app.css; the black and white theme swaps them for greys. */
+  const SHADES = ['var(--c1)', 'var(--c2)', 'var(--c3)', 'var(--c4)', 'var(--c5)', 'var(--c6)'];
+
+  /** A donut with a legend. parts: [{ label, value, sub? }]. Small slices are kept but drawn thin. */
+  function donut(parts, center, label) {
+    const all = parts.filter(p => p.value > 0);
+    const total = all.reduce((a, p) => a + p.value, 0) || 1;
+    const r = 54, round = 2 * Math.PI * r;
+    let at = 0;
+    const arcs = all.map((p, i) => {
+      const len = (p.value / total) * round;
+      const gap = all.length > 1 ? Math.min(3, len / 3) : 0;
+      const s = `<circle cx="70" cy="70" r="${r}" stroke="${SHADES[i % SHADES.length]}" stroke-dasharray="${Math.max(0, len - gap).toFixed(2)} ${round.toFixed(2)}" stroke-dashoffset="${(-at).toFixed(2)}"/>`;
+      at += len;
+      return s;
+    }).join('');
+    return h('div', { class: 'donut-wrap' },
+      h('div', { class: 'donut', role: 'img', 'aria-label': label },
+        h('span', { 'aria-hidden': 'true', html: `<svg viewBox="0 0 140 140"><circle class="track" cx="70" cy="70" r="${r}"/>${arcs}</svg>` }),
+        center ? h('div', { class: 'ring-text', 'aria-hidden': 'true' }, h('b', { text: center[0] }), h('span', { text: center[1] })) : null),
+      h('ul', { class: 'legend' }, all.map((p, i) => h('li', {},
+        h('i', { style: { background: SHADES[i % SHADES.length] }, 'aria-hidden': 'true' }),
+        h('span', { class: 'legend-label' }, p.label, p.sub ? h('span', { class: 'sub', text: p.sub }) : null),
+        h('span', { class: 'num', text: size(p.value) }),
+        h('span', { class: 'num muted', text: `${Math.round((p.value / total) * 100)}%` })))));
+  }
+
+  /** A thin bar for "how big next to the biggest". */
+  const meter = (n, max) => h('div', { class: 'meter', 'aria-hidden': 'true' }, h('span', { style: { width: `${max > 0 ? Math.max(2, (n / max) * 100) : 0}%` } }));
+
+  const baseName = p => String(p || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop() || String(p || '');
+  const FILE_GLYPH = [
+    [/\.(mp4|mkv|mov|avi|wmv|webm)$/i, 'video'], [/\.(png|jpe?g|gif|bmp|webp|heic)$/i, 'picture'],
+    [/\.(mp3|wav|flac|m4a|ogg)$/i, 'music'], [/\.(exe|msi|msix|appx)$/i, 'download'],
+  ];
+  const fileGlyph = name => (FILE_GLYPH.find(([re]) => re.test(name)) || [null, 'file'])[1];
+
   function statCard(glyph, label, big, sub, more, ...actions) {
     return h('div', { class: 'card stat' },
       h('span', { class: 'tile', 'aria-hidden': 'true', html: ICON[glyph] }),
@@ -594,14 +670,14 @@
 
     const appsList = h('ul', { class: 'list' }, (o.top_apps || []).map(a => h('li', {},
       h('button', { class: 'list-row has-ico', type: 'button', onclick: () => go('apps', { open: a.name }), 'aria-label': `${a.name}, ${size(a.total)}. Open details` },
-        h('span', { class: 'tile small letter', 'aria-hidden': 'true', text: (a.name || '?').trim().charAt(0).toUpperCase() }),
+        iconTile(a.icon, appLetter(a.name)),
         h('span', { class: 'name', text: a.name }),
         h('span', { class: 'num', text: size(a.total) })))));
     const foldersList = h('ul', { class: 'list' }, (o.top_folders || []).map(f => {
       const name = String(f.path).replace(/[\\/]+$/, '').split(/[\\/]/).pop() || f.path;
       return h('li', {},
         h('button', { class: 'list-row has-ico', type: 'button', title: f.path, onclick: () => go('storage', { path: f.path }), 'aria-label': `${f.path}, ${size(f.size)}. Open folder` },
-          h('span', { class: 'tile small', 'aria-hidden': 'true', html: ICON[FOLDER_GLYPH[name.toLowerCase()] || 'folder'] }),
+          iconTile(f.icon, { glyph: FOLDER_GLYPH[name.toLowerCase()] || 'folder' }),
           h('span', { style: { minWidth: 0 } }, h('span', { class: 'name', style: { display: 'block' }, text: name }),
             h('span', { class: 'sub', style: { display: 'block' }, text: f.hint || f.path })),
           h('span', { class: 'num', text: size(f.size) })));
@@ -730,19 +806,55 @@
   function renderReport(r) {
     const root = $('#page-storage');
     const refreshBtn = h('button', { class: 'btn', type: 'button', onclick: () => loadStorage({ refresh: true, report: true }) }, h('span', { html: ICON.refresh, style: { display: 'inline-flex' } }), 'Measure again');
-    const sections = (r.sections || []).map(sec => {
-      const rows = sec.rows || [];
-      const max = Math.max(0, ...rows.map(x => x.size || 0));
-      return h('div', { class: 'section' },
-        h('div', { class: 'row', style: { display: 'flex', alignItems: 'baseline', gap: '10px', marginBottom: '10px' } },
-          h('h2', { text: sec.title }),
-          sec.total ? h('span', { class: 'muted num', text: size(sec.total) }) : null),
-        rows.length ? h('div', { class: 'table-wrap' }, h('table', {},
-          h('thead', {}, h('tr', {}, h('th', { text: 'Size', style: { width: '220px' } }), h('th', { text: 'Folder' }), h('th', { text: 'What it is' }))),
-          h('tbody', {}, rows.map(row => {
+    const secs = r.sections || [];
+    const measured = secs.reduce((a, s) => a + (s.total || 0), 0);
+
+    // ---- where the space goes
+    const d = (state.overview && state.overview.disk) || null;
+    const parts = secs.map(s => ({ label: s.title, value: s.total || 0 }));
+    const biggest = secs.slice().sort((a, b) => (b.total || 0) - (a.total || 0))[0];
+    const top = h('div', { class: 'storage-top' },
+      h('div', { class: 'card' },
+        h('div', { class: 'row' }, h('h2', { text: 'Where your space goes' }),
+          h('span', { class: 'muted small', text: r.created_at ? `Measured ${ago(r.created_at)}` : '' })),
+        parts.length ? donut(parts, [size(measured), 'measured'], `Measured space: ${parts.map(p => `${p.label} ${size(p.value)}`).join(', ')}`)
+          : h('div', { class: 'empty', text: 'Nothing measured yet.' })),
+      h('div', { class: 'storage-side' },
+        biggest ? statCard('folder', 'Biggest area', size(biggest.total), biggest.title, null) : null,
+        d && d.total ? statCard('clock', 'Free space', size(d.free), `of ${size(d.total)} on Drive ${d.drive || 'C:'}`, null,
+          h('button', { class: 'btn', type: 'button', onclick: () => go('clean') }, 'Free up space')) : null));
+
+    // ---- biggest folders as tiles
+    const seen = new Set();
+    const rows = secs.flatMap(s => s.rows || []).filter(x => x.path && !/\.[a-z0-9]{2,4}$/i.test(x.path))
+      .sort((a, b) => b.size - a.size).filter(x => !seen.has(x.path) && seen.add(x.path)).slice(0, 8);
+    const maxRow = rows.length ? rows[0].size : 0;
+    const tiles = rows.length ? h('section', { class: 'section', 'aria-labelledby': 'h-ftiles' },
+      h('h2', { id: 'h-ftiles', text: 'Biggest folders' }),
+      h('div', { class: 'ftiles' }, rows.map(x => h('button', {
+        class: 'card ftile', type: 'button', title: x.path, onclick: () => openFolder(x.path), 'aria-label': `${baseName(x.path)}, ${size(x.size)}. Open folder`,
+      },
+        h('div', { class: 'ftile-top' }, iconTile(null, { glyph: FOLDER_GLYPH[baseName(x.path).toLowerCase()] || 'folder' }, { cls: '', kind: 'folder', key: x.path }),
+          h('span', { class: 'big', text: (x.estimated ? '~' : '') + size(x.size) })),
+        h('div', { class: 'ftile-name', text: baseName(x.path) }),
+        h('div', { class: 'ftile-hint', text: x.hint || x.path }),
+        meter(x.size, maxRow))))) : null;
+
+    // ---- every section as a table
+    const sections = secs.map(sec => {
+      const list = sec.rows || [];
+      const max = Math.max(0, ...list.map(x => x.size || 0));
+      return h('section', { class: 'section' },
+        h('div', { class: 'sec-head' }, h('h2', { text: sec.title }), sec.total ? h('span', { class: 'muted num', text: size(sec.total) }) : null),
+        list.length ? h('div', { class: 'table-wrap' }, h('table', {},
+          h('thead', {}, h('tr', {}, h('th', { text: 'Folder' }), h('th', { text: 'Size', style: { width: '220px' } }), h('th', { text: 'What it is' }))),
+          h('tbody', {}, list.map(row => {
+            const isFile = /\.[a-z0-9]{2,4}$/i.test(row.path || '');
             const tr = h('tr', { class: 'clickable' },
+              h('td', { class: 'wrap name-col' }, h('button', { class: 'link-btn name-cell', type: 'button', title: row.path, onclick: (e) => { e.stopPropagation(); openFolder(row.path); } },
+                isFile ? iconTile(null, { glyph: 'file' }) : iconTile(null, { glyph: 'folder' }, { kind: 'folder', key: row.path }),
+                h('span', {}, h('span', { class: 'name', text: baseName(row.path) }), h('span', { class: 'sub path', text: row.path })))),
               h('td', {}, sizeBar(row.size, max, row.estimated)),
-              h('td', { class: 'wrap' }, h('button', { class: 'link-btn', type: 'button', onclick: (e) => { e.stopPropagation(); openFolder(row.path); } }, icon('folder', 'folder'), row.path)),
               h('td', { class: 'wrap muted' }, row.hint || '',
                 /\\AppData\\Local\\Temp\\?$/i.test(row.path || '')
                   ? h('div', { style: { marginTop: '6px' } }, h('button', { class: 'btn small', type: 'button', onclick: (e) => { e.stopPropagation(); go('clean', { section: 'temp' }); } }, 'Clean old temp files'))
@@ -755,8 +867,9 @@
           : h('div', { class: 'note', text: 'Nothing big here.' }));
     });
     clear(root,
-      pageHead('h-storage', 'Storage', r.created_at ? `Measured ${ago(r.created_at)}. Read-only: looking never changes anything.` : 'Read-only: looking never changes anything.', refreshBtn),
-      sections.length ? sections : h('div', { class: 'empty', text: 'No folders measured yet.' }));
+      pageHead('h-storage', 'Storage', 'Read-only: looking never changes anything.', refreshBtn),
+      secs.length ? [top, tiles, sections] : h('div', { class: 'empty', text: 'No folders measured yet. Press Measure again.' }));
+    fillIcons(root);
   }
 
   async function openFolder(path) {
@@ -801,31 +914,36 @@
     const root = $('#page-storage');
     const items = f.items || [];
     const max = Math.max(0, ...items.map(i => i.size || 0));
-    const head = h('div', { class: 'folder-head' },
-      h('button', { class: 'btn', type: 'button', disabled: !f.parent, onclick: () => f.parent && openFolder(f.parent), 'aria-label': 'Up one folder' },
-        h('span', { html: ICON.up, style: { display: 'inline-flex' } }), 'Up'),
-      crumbs(f.path),
-      h('div', { style: { flex: 1 } }),
-      h('button', { class: 'btn small', type: 'button', onclick: () => call('open_target', f.path) }, h('span', { html: ICON.open, style: { display: 'inline-flex' } }), 'Open in Explorer'));
+    const head = h('div', { class: 'card folder-head' },
+      iconTile(null, { glyph: 'folder' }, { cls: '', kind: 'folder', key: f.path }),
+      h('div', { style: { minWidth: 0, flex: 1 } },
+        h('div', { class: 'folder-title' }, h('h2', { text: baseName(f.path) }), h('span', { class: 'big', text: size(f.size) })),
+        crumbs(f.path)),
+      h('div', { class: 'toolbar' },
+        h('button', { class: 'btn', type: 'button', disabled: !f.parent, onclick: () => f.parent && openFolder(f.parent), 'aria-label': 'Up one folder' },
+          h('span', { html: ICON.up, style: { display: 'inline-flex' } }), 'Up'),
+        h('button', { class: 'btn', type: 'button', onclick: () => call('open_target', f.path) }, h('span', { html: ICON.open, style: { display: 'inline-flex' } }), 'Open in Explorer')));
     const table = items.length ? h('div', { class: 'table-wrap' }, h('table', {},
       h('thead', {}, h('tr', {},
-        h('th', { text: 'Size', style: { width: '180px' } }), h('th', { text: 'Name' }), h('th', { text: 'What\'s inside' }), h('th', { text: 'Can Linis clean it?' }))),
+        h('th', { text: 'Name' }), h('th', { text: 'Size', style: { width: '200px' } }), h('th', { text: 'What\'s inside' }), h('th', { text: 'Can Linis clean it?' }))),
       h('tbody', {}, items.map(it => {
         const tr = h('tr', { class: it.is_dir ? 'clickable' : '' },
-          h('td', {}, sizeBar(it.size, max, it.estimated)),
           h('td', { class: 'wrap name-col' }, it.is_dir
-            ? h('button', { class: 'link-btn', type: 'button', onclick: (e) => { e.stopPropagation(); openFolder(it.path); }, 'aria-label': `Open folder ${it.name}` }, icon('folder', 'folder'), it.name)
-            : h('span', {}, icon('file'), it.name)),
+            ? h('button', { class: 'link-btn name-cell', type: 'button', onclick: (e) => { e.stopPropagation(); openFolder(it.path); }, 'aria-label': `Open folder ${it.name}` },
+              iconTile(null, { glyph: 'folder' }, { kind: 'folder', key: it.path }), h('span', { class: 'name', text: it.name }))
+            : h('span', { class: 'name-cell' }, iconTile(null, { glyph: fileGlyph(it.name) }), h('span', { class: 'name', text: it.name }))),
+          h('td', {}, sizeBar(it.size, max, it.estimated)),
           h('td', { class: 'wrap muted', text: it.summary || '' }),
           h('td', { class: 'wrap' }, canCleanCell(it.can_clean)));
         if (it.is_dir) tr.addEventListener('click', () => openFolder(it.path));
         return tr;
       })))) : h('div', { class: 'empty', text: 'This folder is empty.' });
     clear(root,
-      pageHead('h-storage', 'Storage', `${size(f.size)} in this folder. Read-only.`),
+      pageHead('h-storage', 'Storage', 'Read-only: looking never changes anything.'),
       head,
       f.summary ? h('p', { class: 'folder-summary', text: f.summary }) : null,
       table);
+    fillIcons(root);
   }
 
   // ================================================================== APPS

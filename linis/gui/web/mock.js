@@ -42,6 +42,16 @@
     a.has_uninstaller = a.name !== 'Orphan Recorder';
   });
 
+  // Made-up icons for the preview (never real logos): a coloured rounded square with a letter.
+  const HUES = [145, 205, 265, 330, 25, 50, 180];
+  const fakeIcon = (name, folder = false) => {
+    const hue = HUES[[...String(name)].reduce((a, ch) => a + ch.charCodeAt(0), 0) % HUES.length];
+    const body = folder
+      ? `<path d="M4 14a4 4 0 0 1 4-4h10l4 4h18a4 4 0 0 1 4 4v18a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4z" fill="hsl(${hue} 70% 55%)"/>`
+      : `<rect x="4" y="4" width="40" height="40" rx="10" fill="hsl(${hue} 65% 45%)"/><text x="24" y="31" font-family="Segoe UI,sans-serif" font-size="20" font-weight="700" fill="#fff" text-anchor="middle">${String(name).trim().charAt(0).toUpperCase()}</text>`;
+    return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">${body}</svg>`);
+  };
+
   const bin = [
     { id: 31, label: 'Clean: 4 files', started_at: now() - 86400 * 2, items: 4, bytes: 1.3 * GB },
     { id: 35, label: 'CapCut leftovers', started_at: now() - 7200, items: 3, bytes: 812 * MB },
@@ -678,14 +688,14 @@
         last_scan: { when: now() - 86400 * 2 - 3000, files: 184233 },
         suggestions: by, ticked: { count: t.length, bytes: t.reduce((a, s) => a + s.size, 0) },
         bin: { linis_bytes: bin.reduce((a, b) => a + b.bytes, 0), batches: bin.length },
-        top_apps: apps.filter(a => !a.protected).sort((a, b) => b.total - a.total).slice(0, 5).map(a => ({ name: a.name, total: a.total, can_uninstall: a.can_uninstall })),
+        top_apps: apps.filter(a => !a.protected).sort((a, b) => b.total - a.total).slice(0, 5).map(a => ({ name: a.name, total: a.total, can_uninstall: a.can_uninstall, icon: fakeIcon(a.name) })),
         top_folders: [
           { path: H + '\\Videos', size: 61 * GB, hint: 'Your videos' },
           { path: 'C:\\Program Files (x86)\\Steam\\steamapps', size: 40.2 * GB, hint: 'Steam games' },
           { path: H + '\\Downloads', size: 18.7 * GB, hint: 'Downloads — installers pile up here' },
           { path: H + '\\AppData\\Local\\CapCut', size: 5.2 * GB, hint: 'CapCut data and cache' },
           { path: 'C:\\Windows\\SoftwareDistribution', size: 3.1 * GB, hint: 'Windows Update files' },
-        ],
+        ].map(f => ({ ...f, icon: fakeIcon(f.path.split('\\').pop(), true) })),
         screens: (({ analyzed, total, suggested, suggested_bytes }) => ({ analyzed, total, suggested, suggested_bytes }))(shotsStatus()),
         temp: tempPlan ? { old_bytes: tempPlan.totals.old_bytes, total_bytes: tempPlan.totals.total_bytes, days: tempPlan.days, when: tempPlan.created_at, from: 'plan' }
           : { old_bytes: 0, total_bytes: 0, days: 7, when: null, from: null },
@@ -794,6 +804,11 @@
           { name: '<script>alert(1)</script>.txt', path: path + '\\<script>alert(1)</script>.txt', is_dir: false, size: 2048, summary: 'Text file with a weird <b>name</b> (escaping test)', can_clean: '', estimated: false },
         ],
       };
+    },
+    async icons(kind, keys) {
+      await wait(250);
+      if (!Array.isArray(keys) || keys.length > 300) return { error: 'Ask for at most 300 icons at once.' };
+      return { icons: Object.fromEntries(keys.map(k => [k, kind === 'app' ? fakeIcon(k) : fakeIcon(String(k).split('\\').pop(), true)])) };
     },
     async apps_list(refresh) {
       await wait(refresh ? 1500 : 250);

@@ -47,8 +47,12 @@ Sizes are bytes (int). Times are unix seconds (float) or null.
 ### Window look
 - `ui_prefs()` returns the saved settings, or `{}` (also when the file is missing or broken).
 - `ui_prefs_set(prefs)` merges and saves, then returns the saved settings; `{error}` if nothing valid was sent.
-  - Only `{"mascot": {"x", "y"}}` is kept: where Walis sits, as fractions 0..1 of the free space in the window. Other keys and values outside 0..1 are dropped.
+  - Only `{"theme": "green" | "mono"}` and `{"mascot": {"x", "y"}}` are kept: the colour theme, and where Walis sits as fractions 0..1 of the free space in the window. Other keys and values are dropped.
   - Saved in `~/.linis/ui.json`, because the window's own storage is wiped when it closes.
+
+### Icons
+- `icons(kind, keys)` returns `{"icons": {key: "file:///…png" | null}}`: the real icon of each app (`kind` `"app"`, keys are app names) or folder (`kind` `"folder"`, keys are folder paths that Linis itself listed in `overview`, `storage_report` or `folder`; any other path gives null). At most 300 keys. Read-only.
+- The icons are read from Windows (the uninstall entry's `DisplayIcon`, or the folder's shell icon) and cached as small PNGs in `~/.linis/icons`. `overview` already includes `icon` for `top_apps` and `top_folders`. Nothing is downloaded. In sandbox mode only sandbox paths are read.
 
 ## Storage
 - `storage_report(refresh=false)` returns `{"created_at", "sections": [{"title", "rows": [{"path", "size", "hint", "estimated"}]}]}`

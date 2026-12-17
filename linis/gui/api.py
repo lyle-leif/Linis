@@ -25,11 +25,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 from linis import __version__
-from linis.core import apps, audit, cleanup, db, evidence, recyclebin, scanner, storage
+from linis.core import apps, audit, cleanup, db, evidence, icons, recyclebin, scanner, storage
 from linis.core.config import Context
 
 CONFIRM_WORD = "delete"
 FORGET_WORD = "forget"
+ICONS_MAX = 300           # icons per icons() call
 THUMBS_MAX = 300          # thumbnails made per screens_list call (the rest show a placeholder)
 SCREEN_PSEUDO_TAGS = ("suggested", "kept")
 OPEN_OK_PREFIX = ("ms-settings:",)
@@ -126,6 +127,8 @@ class Api:
         self._bg_lock = threading.Lock()
         self._bg: dict[str, threading.Thread] = {}   # background re-measurements for the Overview
         self._agent = None
+        self._listed: set[str] = set()              # folders Linis itself showed the page (icons only)
+        self._listed_lock = threading.Lock()
         self._opener = opener or (lambda t: os.startfile(t))  # noqa: S606 - checked in open_target
         self._uninstall_kwargs = uninstall_kwargs or {}
         self._force_kwargs = force_kwargs or {}     # tests: fake elevate / reg for force_remove.run
@@ -256,6 +259,11 @@ class Api:
                         seen.add(f["path"])
                         uniq.append(f)
                 folders = uniq[:5]
+            self._saw(f["path"] for f in folders)
+            for f in folders:
+                f["icon"] = self._uri(icons.folder_icon(self._ctx, f["path"]))
+            for a, e in zip([a for a in (rep.apps if rep else []) if not (a.protected and "Windows" in a.protected)][:5], top_apps):
+                e["icon"] = self._app_icon(a)
             return {"version": __version__, "disk": disk,
                     "last_scan": {"when": last["finished_at"], "files": last["files_seen"]} if last else None,
                     "suggestions": by, "ticked": {"count": t[0], "bytes": t[1]},
@@ -318,7 +326,10 @@ class Api:
                     "sections": [{"title": s.title, "path": s.path, "total": s.total,
                                   "rows": [{"path": e.path, "size": e.size, "hint": e.hint or "", "estimated": False}
                                            for e in s.entries]} for s in rep.sections]}
-        return self._read(go)
+        out = self._read(go)
+        for s in out.get("sections", []):
+            self._saw(r["path"] for r in s["rows"])
+        return out
 
     def folder(self, path: str) -> dict:
         def go():
@@ -334,6 +345,46 @@ class Api:
                     "items": [{"name": i.name, "path": i.path, "is_dir": i.is_dir, "size": i.size,
                                "summary": i.summary, "can_clean": i.can_clean, "estimated": i.estimated}
                               for i in items]}
+        out = self._read(go)
+        if "path" in out:
+            self._saw([out["path"], *(i["path"] for i in out["items"] if i["is_dir"])])
+        return out
+
+    # ------------------------------------------------------------------ icons
+    def _saw(self, paths) -> None:
+        with self._listed_lock:
+            self._listed.update(os.path.normcase(str(p)) for p in paths if p)
+
+    @staticmethod
+    def _uri(p: str | None) -> str | None:
+        return Path(p).as_uri() if p else None
+
+    def _app_icon(self, a: apps.App) -> str | None:
+        src = icons.app_source(a.icon, a.install_location, a.name)
+        return self._uri(icons.app_icon(self._ctx, *src)) if src else None
+
+    def icons(self, kind: str, keys: list[str]) -> dict:
+        """Real icons for app names (kind "app") or folders Linis listed (kind "folder").
+        Returns {"icons": {key: file URI or null}}. Only reads; a missing icon is null."""
+        def go():
+            if kind not in ("app", "folder"):
+                raise GuiError("Unknown icon kind.")
+            if not isinstance(keys, list) or len(keys) > ICONS_MAX:
+                raise GuiError(f"Ask for at most {ICONS_MAX} icons at once.")
+            want = [str(k) for k in keys if isinstance(k, str) and k][:ICONS_MAX]
+            out: dict[str, str | None] = {}
+            if kind == "app":
+                rep = apps.load(self._ctx)
+                by = {a.name.lower(): a for a in (rep.apps if rep else [])}
+                for k in want:
+                    a = by.get(k.lower())
+                    out[k] = self._app_icon(a) if a else None
+            else:
+                with self._listed_lock:
+                    listed = set(self._listed)
+                for k in want:
+                    out[k] = self._uri(icons.folder_icon(self._ctx, k)) if os.path.normcase(k) in listed else None
+            return {"icons": out}
         return self._read(go)
 
     # ------------------------------------------------------------------ apps

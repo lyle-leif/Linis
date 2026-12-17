@@ -16,6 +16,7 @@ Everything is in `%USERPROFILE%\.linis` on your computer:
 - saved reports (apps, storage, Temp files, developer caches), which include file and folder paths;
 - `audit.log`, a record of what Linis did, including paths and what the assistant looked up;
 - for the Screenshot Analyzer: the text read from your screenshots, captions, tags and small thumbnails. This can be private. `linis screens forget` erases it.
+- in `icons`: small copies of the icons of your apps and folders, read from Windows on your computer so the window can show them. Nothing is downloaded. You can delete this folder at any time.
 
 Uninstalling Linis leaves this folder. Delete it yourself to remove all of it.
 

@@ -80,6 +80,7 @@ class App:
     protected: str | None = None           # why Linis won't offer to uninstall it
     hint: str | None = None
     reg_key: str = ""                      # e.g. HKCU\Software\...\Uninstall\CapCut (for force remove)
+    icon: str = ""                         # the registry's DisplayIcon ("C:\x\app.exe,0"); only shown, never run
 
     @property
     def data_size(self) -> int:
@@ -110,7 +111,8 @@ class AppsReport:
         apps = []
         for a in d["apps"]:
             a["data"] = [tuple(x) for x in a.get("data", [])]
-            apps.append(App(**a))
+            known = App.__dataclass_fields__
+            apps.append(App(**{k: x for k, x in a.items() if k in known}))
         return cls(d["created_at"], apps, d.get("seconds", 0.0))
 
 
@@ -146,8 +148,9 @@ def _from_registry() -> list[App]:
                                 "update", "hotfix", "security update"):
                             continue
                         loc = str(v("InstallLocation") or "").strip().strip('"')
+                        display_icon = str(v("DisplayIcon") or "").strip()
                         if not loc:
-                            icon = str(v("DisplayIcon") or "").split(",")[0].strip().strip('"')
+                            icon = display_icon.split(",")[0].strip().strip('"')
                             if icon.lower().endswith(".exe") and os.path.isabs(icon):
                                 loc = os.path.dirname(icon)
                         app = App(name=name, publisher=str(v("Publisher") or ""), version=str(v("DisplayVersion") or ""),
@@ -155,7 +158,7 @@ def _from_registry() -> list[App]:
                                   estimated_kb=int(v("EstimatedSize", 0) or 0), scope=scope,
                                   install_date=str(v("InstallDate") or ""),
                                   system_component=bool(v("SystemComponent", 0)),
-                                  reg_key=prefix + "\\" + sub)
+                                  reg_key=prefix + "\\" + sub, icon=display_icon)
                         prev = out.get(name.lower())
                         if prev is None or (not prev.uninstall and app.uninstall):
                             out[name.lower()] = app
@@ -176,7 +179,8 @@ def _from_sandbox(ctx: Context) -> list[App]:
         apps.append(App(name=a["name"], publisher=a.get("publisher", ""), version=a.get("version", ""),
                         install_location=loc, uninstall=a.get("uninstall", ""),
                         estimated_kb=a.get("size_kb", 0), scope=a.get("scope", "user"),
-                        system_component=bool(a.get("system", False)), reg_key=a.get("reg_key", "")))
+                        system_component=bool(a.get("system", False)), reg_key=a.get("reg_key", ""),
+                        icon=a.get("icon", "")))
     return apps
 
 
