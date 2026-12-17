@@ -37,7 +37,7 @@ OPEN_OK_EXACT = {"shell:RecycleBinFolder"}
 TEMP_PAGE_ROWS = 500      # temp items sent to the page (biggest first); the rest are counted, ids stay stable
 TEMP_SOURCES = 12
 TEMP_IN_USE = 20
-UI_PREFS_FILE = "ui.json"   # window look settings (mascot place); in ~/.linis, survives the wiped webview profile
+UI_PREFS_FILE = "ui.json"   # window look settings (theme, mascot place); in ~/.linis, survives the wiped webview profile
 _UI_PREFS_LOCK = threading.Lock()
 ASK_TIMEOUT = 600         # seconds a job waits for the user's yes/no (then: no)
 CACHES_TTL = 600          # seconds caches_list keeps its answer (dropped after a clear)
@@ -704,11 +704,13 @@ class Api:
         with self._sc_lock:
             self._sc.update(kw)
 
-    # ------------------------------------------------------------------ window look (mascot place)
+    # ------------------------------------------------------------------ window look (theme, mascot place)
     @staticmethod
     def _clean_prefs(prefs: Any) -> dict:
-        """Keep only what the page may store: ``mascot`` = ``{x, y}``, each a fraction 0..1."""
+        """Keep only what the page may store: ``theme`` (green or mono) and ``mascot`` = ``{x, y}``, fractions 0..1."""
         out: dict = {}
+        if isinstance(prefs, dict) and prefs.get("theme") in ("green", "mono"):
+            out["theme"] = prefs["theme"]
         m = prefs.get("mascot") if isinstance(prefs, dict) else None
         if isinstance(m, dict):
             try:

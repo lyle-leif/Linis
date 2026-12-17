@@ -117,6 +117,15 @@
     refresh: SVG('<path d="M20 11a8 8 0 0 0-14.3-4.9L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.3 4.9L20 16"/><path d="M20 20v-4h-4"/>'),
     send: SVG('<path d="M5 12h13M13 6l6 6-6 6"/>'),
     open: SVG('<path d="M14 4h6v6"/><path d="M20 4l-9 9"/><path d="M18 14v4.5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 4 18.5v-11A1.5 1.5 0 0 1 5.5 6H10"/>'),
+    broom: SVG('<path d="M19 4l-7 7"/><path d="M9.5 9.5l5 5-3 5.5c-3 0-6.5-2.5-7.5-7.5z"/><path d="M8 17l2-3"/>'),
+    check: SVG('<path d="M5 12.5l4.5 4.5L19 7.5"/>'),
+    bin: SVG('<path d="M4 7h16M10 11v6M14 11v6"/><path d="M6 7l1 12.5A1.5 1.5 0 0 0 8.5 21h7a1.5 1.5 0 0 0 1.5-1.5L18 7M9 7V4.5h6V7"/>'),
+    clock: SVG('<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>'),
+    shot: SVG('<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 15l5-4 4 3 3-2 6 4"/><circle cx="15.5" cy="9.5" r="1.5"/>'),
+    download: SVG('<path d="M12 4v11M7 11l5 5 5-5M5 20h14"/>'),
+    video: SVG('<rect x="3" y="6" width="13" height="12" rx="2"/><path d="M16 10.5l5-3v9l-5-3z"/>'),
+    picture: SVG('<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M4 16l4.5-4 4 3.5 3-2.5 4.5 4"/><circle cx="9" cy="9" r="1.3"/>'),
+    music: SVG('<path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/>'),
   };
   const icon = (name, cls = '') => h('span', { class: `ico ${cls}`, html: ICON[name] });
 
@@ -398,6 +407,7 @@
     if (!PAGES[page]) return;
     if (page !== 'apps') drawer.close();
     if (page !== 'screens') state.screens.sel = null;     // leaving the page ends select mode
+    if (page !== 'overview') mascot.dock(null);           // back to floating where the user left him
     state.page = page;
     $$('.nav button').forEach(b => {
       if (b.dataset.page === page) b.setAttribute('aria-current', 'page');
@@ -505,6 +515,27 @@
     else nb.hidden = true;
   }
 
+  /** A ring showing how full something is (0..100). The words inside carry the value. */
+  function ring(pct, label, cls = '') {
+    const r = 62, round = 2 * Math.PI * r;
+    return h('div', { class: `ring ${cls}`, role: 'img', 'aria-label': label },
+      h('span', { 'aria-hidden': 'true', html: `<svg viewBox="0 0 140 140"><circle class="track" cx="70" cy="70" r="${r}"/><circle class="value" cx="70" cy="70" r="${r}" stroke-dasharray="${(round * pct / 100).toFixed(1)} ${round.toFixed(1)}"/></svg>` }),
+      h('div', { class: 'ring-text', 'aria-hidden': 'true' }, h('b', { text: `${pct.toFixed(0)}%` }), h('span', { text: 'used' })));
+  }
+
+  function statCard(glyph, label, big, sub, more, ...actions) {
+    return h('div', { class: 'card stat' },
+      h('span', { class: 'tile', 'aria-hidden': 'true', html: ICON[glyph] }),
+      h('div', { class: 'stat-body' },
+        h('div', { class: 'stat-label', text: label }),
+        h('div', { class: 'big', text: big }),
+        h('div', { class: 'stat-sub', text: sub }),
+        more,
+        h('div', { class: 'stat-actions' }, actions)));
+  }
+
+  const FOLDER_GLYPH = { downloads: 'download', videos: 'video', pictures: 'picture', screenshots: 'shot', music: 'music', documents: 'file' };
+
   function renderOverview(o) {
     const root = $('#page-overview');
     const d = o.disk || {};
@@ -513,79 +544,85 @@
     const allBytes = ['high', 'medium', 'low'].reduce((a, k) => a + (sg[k]?.bytes || 0), 0);
     const tk = o.ticked || { count: 0, bytes: 0 };
     const bin = o.bin || { linis_bytes: 0, batches: 0 };
+    const drive = `Drive ${d.drive || 'C:'}`;
 
-    const diskCard = h('div', { class: 'card disk' },
-      h('div', { class: 'row' },
-        h('div', { class: 'card-title', style: { margin: 0 }, text: `Drive ${d.drive || 'C:'}` }),
-        h('div', { class: 'muted num', text: d.total ? `${pct.toFixed(0)}% used` : '' })),
-      h('div', {
-        class: 'disk-bar' + (pct > 95 ? ' full' : pct > 85 ? ' high' : ''), role: 'meter',
-        'aria-label': `Drive ${d.drive || 'C:'} used`, 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': pct.toFixed(0),
-        'aria-valuetext': `${size(d.used)} used of ${size(d.total)}, ${size(d.free)} free`,
-      }, h('span', { style: { width: pct + '%' } })),
-      h('div', { class: 'disk-legend' },
-        h('span', {}, h('b', { text: size(d.free) }), ' free'),
-        h('span', {}, h('b', { text: size(d.used) }), ' used'),
-        h('span', {}, h('b', { text: size(d.total) }), ' total')));
+    const figure = (cls, label, bytes) => h('div', { class: `drive-stat ${cls}` },
+      h('div', { class: 'lab' }, cls ? h('i', { 'aria-hidden': 'true' }) : null, label),
+      h('div', { class: 'big', text: size(bytes) }));
+    const slot = h('div', { class: 'mascot-dock' });
+    const diskCard = h('div', { class: 'card drive' },
+      h('div', { class: 'drive-name' }, h('h2', { text: drive }), h('div', { class: 'muted', text: 'Local disk' })),
+      ring(pct, `${drive} is ${pct.toFixed(0)}% used: ${size(d.used)} of ${size(d.total)}`, pct > 95 ? 'full' : pct > 85 ? 'high' : ''),
+      h('div', { class: 'drive-figures' },
+        h('div', { class: 'drive-stats' },
+          figure('used', 'Used space', d.used), figure('free', 'Free space', d.free), figure('', 'Total capacity', d.total)),
+        h('button', { class: 'btn', type: 'button', onclick: () => go('storage') }, 'Explore storage', h('span', { 'aria-hidden': 'true', html: ICON.send }))),
+      slot);
 
     const confLine = (k, label) => h('div', { class: 'conf-line' },
       h('span', { class: `badge ${k}`, text: label }),
       h('span', { class: 'muted', text: plural(sg[k]?.count || 0, 'file') }),
       h('span', { class: 'num', text: size(sg[k]?.bytes || 0) }));
 
-    const canCard = h('div', { class: 'card' },
-      h('div', { class: 'card-title', text: 'Linis can clean' }),
-      h('div', { class: 'big', text: size(allBytes) }),
-      h('div', { class: 'conf-lines' }, confLine('high', 'proven'), confLine('medium', 'likely'), confLine('low', 'maybe')),
-      extraCleanLines(o),
-      h('div', { style: { marginTop: '14px' } }, h('button', { class: 'btn small', type: 'button', onclick: () => go('clean') }, 'Review suggestions')));
-
-    const tickCard = h('div', { class: 'card' },
-      h('div', { class: 'card-title', text: 'Ticked to clean' }),
-      h('div', { class: 'big', text: size(tk.bytes) }),
-      h('div', { class: 'muted', text: plural(tk.count || 0, 'file') + ' ticked' }),
-      h('div', { class: 'toolbar', style: { marginTop: '14px' } },
-        h('button', { class: 'btn primary small', type: 'button', disabled: !tk.count, onclick: () => cleanFlow() }, 'Clean…'),
-        h('button', { class: 'btn small', type: 'button', onclick: () => go('clean') }, 'Choose files')));
-
-    const binCard = h('div', { class: 'card' },
-      h('div', { class: 'card-title', text: 'In Recycle Bin from Linis' }),
-      h('div', { class: 'big', text: size(bin.linis_bytes) }),
-      h('div', { class: 'muted', text: bin.batches ? `${plural(bin.batches, 'batch', 'batches')} — space comes back once they're emptied` : 'Nothing waiting' }),
-      h('div', { style: { marginTop: '14px' } }, h('button', { class: 'btn small', type: 'button', onclick: () => go('bin') }, 'Open Recycle Bin page')));
+    const canCard = statCard('broom', 'Linis can clean', size(allBytes), 'Review files before cleaning',
+      [h('div', { class: 'conf-lines' }, confLine('high', 'proven'), confLine('medium', 'likely'), confLine('low', 'maybe')), extraCleanLines(o)],
+      h('button', { class: 'btn', type: 'button', onclick: () => go('clean') }, 'Review suggestions'));
+    const tickCard = statCard('check', 'Ticked to clean', size(tk.bytes), `${plural(tk.count || 0, 'file')} selected`, null,
+      tk.count ? h('button', { class: 'btn primary', type: 'button', onclick: () => cleanFlow() }, 'Clean selected')
+        : h('button', { class: 'btn', type: 'button', onclick: () => go('clean') }, 'Choose files'));
+    const binCard = statCard('bin', 'In Recycle Bin', size(bin.linis_bytes),
+      bin.batches ? `${plural(bin.batches, 'batch', 'batches')} from Linis · space returns when emptied` : 'Nothing from Linis is waiting', null,
+      h('button', { class: 'btn', type: 'button', onclick: () => go('bin') }, 'Open Recycle Bin'));
 
     const ls = o.last_scan;
-    const scanCard = h('div', { class: 'card' },
-      h('div', { class: 'row' },
-        h('div', {},
-          h('div', { class: 'card-title', text: 'Last scan' }),
-          h('div', {}, ls ? h('span', { title: dateText(ls.when) }, h('b', { text: ago(ls.when) }), h('span', { class: 'muted', text: ` · ${Number(ls.files || 0).toLocaleString()} files looked at` }))
-            : h('span', { class: 'muted', text: 'Linis hasn\'t scanned your folders yet.' }))),
-        h('button', { class: 'btn primary', type: 'button', 'data-scan-btn': '', onclick: runScan }, 'Scan now')),
+    const bar = (glyph, label, value, button, more) => h('div', { class: 'card infobar' },
+      h('span', { class: 'tile small', 'aria-hidden': 'true', html: ICON[glyph] }),
+      h('div', { class: 'infobar-label', text: label }),
+      h('div', { class: 'infobar-value' }, value),
+      button, more);
+    const scanBar = bar('clock', 'Last scan',
+      ls ? h('span', { title: dateText(ls.when) }, h('b', { text: ago(ls.when) }), ` · ${Number(ls.files || 0).toLocaleString()} files checked`)
+        : 'Linis hasn\'t scanned your folders yet.',
+      h('button', { class: 'btn primary', type: 'button', 'data-scan-btn': '', onclick: runScan }, 'Scan now'),
       h('div', { class: 'scan-state', 'data-scan-state': '', 'aria-live': 'polite' }));
+    const s = o.screens;
+    const shotsBar = !s ? null : bar('shot', 'Screenshots',
+      s.total ? [h('b', { text: `${Number(s.analyzed || 0).toLocaleString()} analyzed` }), ' · ',
+        h('b', { text: `${Number(s.suggested || 0).toLocaleString()} suggested` }), ` (${size(s.suggested_bytes || 0)})`]
+        : 'No screenshots found yet. A scan finds them.',
+      h('button', { class: 'btn', type: 'button', onclick: () => go('screens') }, 'Open Screenshots'));
 
     const appsList = h('ul', { class: 'list' }, (o.top_apps || []).map(a => h('li', {},
-      h('button', { class: 'list-row', type: 'button', onclick: () => go('apps', { open: a.name }), 'aria-label': `${a.name}, ${size(a.total)}. Open details` },
+      h('button', { class: 'list-row has-ico', type: 'button', onclick: () => go('apps', { open: a.name }), 'aria-label': `${a.name}, ${size(a.total)}. Open details` },
+        h('span', { class: 'tile small letter', 'aria-hidden': 'true', text: (a.name || '?').trim().charAt(0).toUpperCase() }),
         h('span', { class: 'name', text: a.name }),
         h('span', { class: 'num', text: size(a.total) })))));
-    const foldersList = h('ul', { class: 'list' }, (o.top_folders || []).map(f => h('li', {},
-      h('button', { class: 'list-row', type: 'button', onclick: () => go('storage', { path: f.path }), 'aria-label': `${f.path}, ${size(f.size)}. Open folder` },
-        h('span', { style: { minWidth: 0 } }, h('span', { class: 'name', style: { display: 'block' } }, icon('folder', 'folder'), f.path),
-          f.hint ? h('span', { class: 'sub', style: { display: 'block' }, text: f.hint }) : null),
-        h('span', { class: 'num', text: size(f.size) })))));
+    const foldersList = h('ul', { class: 'list' }, (o.top_folders || []).map(f => {
+      const name = String(f.path).replace(/[\\/]+$/, '').split(/[\\/]/).pop() || f.path;
+      return h('li', {},
+        h('button', { class: 'list-row has-ico', type: 'button', title: f.path, onclick: () => go('storage', { path: f.path }), 'aria-label': `${f.path}, ${size(f.size)}. Open folder` },
+          h('span', { class: 'tile small', 'aria-hidden': 'true', html: ICON[FOLDER_GLYPH[name.toLowerCase()] || 'folder'] }),
+          h('span', { style: { minWidth: 0 } }, h('span', { class: 'name', style: { display: 'block' }, text: name }),
+            h('span', { class: 'sub', style: { display: 'block' }, text: f.hint || f.path })),
+          h('span', { class: 'num', text: size(f.size) })));
+    }));
+
+    const listCard = (title, more, page, list, none) => h('div', { class: 'card' },
+      h('div', { class: 'row' }, h('h2', { text: title }), h('button', { class: 'btn ghost small', type: 'button', onclick: () => go(page) }, more)),
+      list || h('div', { class: 'empty', text: none }));
 
     clear(root,
-      pageHead('h-overview', 'Overview', 'A safe look at where your space goes. Nothing is deleted without you.'),
+      pageHead('h-overview', 'Overview', 'A clear view of your storage.',
+        h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Refresh the overview', title: 'Refresh', html: ICON.refresh, onclick: () => loadOverview() })),
       diskCard,
-      h('div', { class: 'grid cols-3' }, canCard, tickCard, binCard),
-      o.screens ? h('div', { class: 'grid cols-2', style: { marginTop: '16px' } }, scanCard, screensOverviewCard(o.screens))
-        : h('div', { style: { marginTop: '16px' } }, scanCard),
-      h('div', { class: 'grid cols-2 section' },
-        h('div', { class: 'card' }, h('div', { class: 'row' }, h('h2', { text: 'Biggest apps' }), h('button', { class: 'btn ghost small', type: 'button', onclick: () => go('apps') }, 'All apps')),
-          (o.top_apps || []).length ? appsList : h('div', { class: 'empty', text: 'Apps haven\'t been measured yet. Open the Apps page.' })),
-        h('div', { class: 'card' }, h('div', { class: 'row' }, h('h2', { text: 'Biggest folders' }), h('button', { class: 'btn ghost small', type: 'button', onclick: () => go('storage') }, 'Storage')),
-          (o.top_folders || []).length ? foldersList : h('div', { class: 'empty', text: 'No storage report yet. Open the Storage page.' }))),
+      h('div', { class: 'stats' }, canCard, tickCard, binCard),
+      scanBar,
+      h('div', { class: 'grid cols-2', style: { marginTop: '16px' } },
+        listCard('Biggest apps', 'All apps', 'apps', (o.top_apps || []).length ? appsList : null, 'Apps haven\'t been measured yet. Open the Apps page.'),
+        listCard('Biggest folders', 'Storage', 'storage', (o.top_folders || []).length ? foldersList : null, 'No storage report yet. Open the Storage page.')),
+      shotsBar,
       extrasSection());
+    mascot.dock(slot);
     updateScanUI();
   }
 
@@ -658,22 +695,6 @@
               !i.ok && i.fix ? h('span', { class: 'sub', style: { display: 'block' } }, /^(ollama|pip) /.test(i.fix) ? h('code', { text: i.fix }) : i.fix) : null))))
         : h('div', { style: { marginTop: '10px' } }, h('b', { text: 'Everything is ready.' }), h('span', { class: 'muted', text: ' The local AI, the screenshot model and Windows text recognition were all found.' })),
       h('div', { class: 'scan-state', text: 'Cleaning never needs these. They power the assistant and the Screenshot Analyzer, on this laptop only.' }));
-  }
-
-  function screensOverviewCard(s) {
-    const line = s.total
-      ? [h('b', { text: `${Number(s.analyzed || 0).toLocaleString()} analyzed` }),
-        h('span', { class: 'muted', text: ' · ', title: `${Number(s.total).toLocaleString()} screenshots found` }),
-        h('b', { text: `${Number(s.suggested || 0).toLocaleString()} suggested` }),
-        h('span', { class: 'muted', text: ` (${size(s.suggested_bytes || 0)})` })]
-      : [h('span', { class: 'muted', text: 'No screenshots found yet. A scan finds them.' })];
-    return h('div', { class: 'card' },
-      h('div', { class: 'row' },
-        h('div', { style: { minWidth: 0 } },
-          h('div', { class: 'card-title', text: 'Screenshots' }),
-          h('div', {}, line)),
-        h('button', { class: 'btn', type: 'button', onclick: () => go('screens') }, 'Open Screenshots')),
-      h('div', { class: 'scan-state', text: 'Read on this laptop only. Receipts, school and IDs are never suggested.' }));
   }
 
   // ================================================================== STORAGE
@@ -3199,8 +3220,17 @@
     const room = () => ({ w: Math.max(0, innerWidth - el.offsetWidth - 2 * MARGIN), h: Math.max(0, innerHeight - el.offsetHeight - 2 * MARGIN) });
     const clamp01 = v => Math.min(1, Math.max(0, v));
 
+    /** Sit inside `slot` (the Overview's drive card), or float again when slot is null. */
+    function dock(slot) {
+      if (!el) return;
+      el.classList.toggle('docked', !!slot);
+      if (slot) { el.style.left = el.style.top = el.style.bottom = ''; slot.appendChild(el); return; }
+      if (el.parentElement !== document.body) document.body.insertBefore(el, $('#drawer-backdrop'));
+      place();
+    }
+
     function place() {
-      if (!el || !pos) return;
+      if (!el || !pos || el.classList.contains('docked')) return;
       const r = room();
       el.style.left = `${MARGIN + clamp01(pos.x) * r.w}px`;
       el.style.top = `${MARGIN + clamp01(pos.y) * r.h}px`;
@@ -3293,6 +3323,7 @@
       let drag = null;
       el.addEventListener('pointerdown', e => {
         if (e.button !== 0) return;
+        if (el.classList.contains('docked')) { onClick(); return; }   // no dragging out of the card
         const rect = el.getBoundingClientRect();
         drag = { id: e.pointerId, sx: e.clientX, sy: e.clientY, dx: e.clientX - rect.left, dy: e.clientY - rect.top, moved: false };
         el.setPointerCapture(e.pointerId);
@@ -3317,7 +3348,7 @@
 
       el.addEventListener('keydown', e => {
         const d = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
-        if (!d) return;
+        if (!d || el.classList.contains('docked')) return;
         e.preventDefault();
         const rect = el.getBoundingClientRect();
         setPx(rect.left + d[0] * STEP, rect.top + d[1] * STEP);
@@ -3331,8 +3362,23 @@
       });
     }
 
-    return { init, pose, flash, before, after };
+    return { init, dock, pose, flash, before, after };
   })();
+
+  // ================================================================== theme (green, or black and white)
+  function showTheme(name) {
+    const theme = name === 'mono' ? 'mono' : 'green';
+    document.documentElement.dataset.theme = theme;
+    $$('[data-theme-pick]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.themePick === theme)));
+  }
+
+  function initTheme() {
+    $$('[data-theme-pick]').forEach(b => b.addEventListener('click', () => {
+      showTheme(b.dataset.themePick);
+      callRaw('ui_prefs_set', { theme: b.dataset.themePick });
+    }));
+    return callRaw('ui_prefs').then(p => showTheme(p && !p.error && p.theme));
+  }
 
   // ================================================================== boot
   let started = false;
@@ -3349,7 +3395,8 @@
     addEventListener('resize', moveGlider);
     mascot.init();
     $('#drawer-backdrop').addEventListener('click', () => drawer.close());
-    go('overview');
+    // the saved theme first, so the page is drawn once in the right colours
+    initTheme().finally(() => go('overview'));
   }
 
   function boot() {

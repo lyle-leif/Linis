@@ -55,3 +55,11 @@ def test_broken_file_reads_as_empty(api, ctx, content):
     (ctx.data_dir / UI_PREFS_FILE).write_text(content, encoding="utf-8")
     assert api.ui_prefs() == {}
     assert api.ui_prefs_set({"mascot": {"x": 0.5, "y": 0.5}}) == {"mascot": {"x": 0.5, "y": 0.5}}
+
+
+def test_theme_is_saved_beside_the_mascot(api):
+    assert api.ui_prefs_set({"mascot": {"x": 0.5, "y": 0.5}}) == {"mascot": {"x": 0.5, "y": 0.5}}
+    assert api.ui_prefs_set({"theme": "mono"}) == {"mascot": {"x": 0.5, "y": 0.5}, "theme": "mono"}
+    assert api.ui_prefs_set({"theme": "green"})["theme"] == "green"
+    assert "error" in api.ui_prefs_set({"theme": ["mono"]})
+    assert api.ui_prefs()["theme"] == "green"

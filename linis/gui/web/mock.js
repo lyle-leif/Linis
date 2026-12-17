@@ -522,8 +522,11 @@
     async ui_prefs_set(p) {
       await wait(20);
       const m = p && p.mascot;
-      if (!m || !(m.x >= 0 && m.x <= 1 && m.y >= 0 && m.y <= 1)) return { error: 'Nothing to save.' };
-      uiPrefs.mascot = { x: m.x, y: m.y };
+      const theme = p && (p.theme === 'green' || p.theme === 'mono') ? p.theme : null;
+      const spot = m && m.x >= 0 && m.x <= 1 && m.y >= 0 && m.y <= 1;
+      if (!spot && !theme) return { error: 'Nothing to save.' };
+      if (spot) uiPrefs.mascot = { x: m.x, y: m.y };
+      if (theme) uiPrefs.theme = theme;
       try { sessionStorage.setItem('linis-mock-ui', JSON.stringify(uiPrefs)); } catch (e) { /* preview only */ }
       return JSON.parse(JSON.stringify(uiPrefs));
     },
