@@ -503,6 +503,8 @@
   const hiddenPreflight = () => ({ ok: true, warning: null, block: null });
 
   let startupOn = false;
+  let uiPrefs = {};   // window look settings; kept for the tab in sessionStorage so a reload keeps the mascot place
+  try { uiPrefs = JSON.parse(sessionStorage.getItem('linis-mock-ui') || '{}'); } catch (e) { uiPrefs = {}; }
   let mockChat = { running: false, partial: '', reply: null };
   const api = {
     async setup_check() {
@@ -515,6 +517,15 @@
         { key: 'pillow', name: 'Image tools', ok: true, detail: 'Ready.', fix: '' },
       ];
       return { ok: items.every(i => i.ok), items };
+    },
+    async ui_prefs() { await wait(20); return JSON.parse(JSON.stringify(uiPrefs)); },
+    async ui_prefs_set(p) {
+      await wait(20);
+      const m = p && p.mascot;
+      if (!m || !(m.x >= 0 && m.x <= 1 && m.y >= 0 && m.y <= 1)) return { error: 'Nothing to save.' };
+      uiPrefs.mascot = { x: m.x, y: m.y };
+      try { sessionStorage.setItem('linis-mock-ui', JSON.stringify(uiPrefs)); } catch (e) { /* preview only */ }
+      return JSON.parse(JSON.stringify(uiPrefs));
     },
     async startup_status() { await wait(80); return { enabled: startupOn, current: startupOn, note: '' }; },
     async startup_set(on) { await wait(150); startupOn = !!on; return { enabled: startupOn, current: startupOn, note: '' }; },
@@ -709,6 +720,28 @@
       const tk = suggestions.filter(s => s.kind === 'screenshot' && s.marked && s.checked);
       return { items: list.map(shotOut), count: list.length, query: String(query || ''), tag: t,
         ticked: { count: tk.length, bytes: tk.reduce((a, s) => a + s.size, 0) } };
+    },
+    async screens_delete_preview(ids) {
+      await wait(300);
+      const pick = shots.filter(x => (ids || []).includes(x.id));
+      if (!pick.length) return { error: 'No screenshot is selected.' };
+      const items = pick.map(x => ({ id: x.id, path: x.path || `C:\\Users\\You\\Pictures\\Screenshots\\${x.name}`, size: x.size, reason: null }));
+      return { items, total: items.reduce((a, x) => a + x.size, 0), big_batch: false };
+    },
+    async screens_delete(ids, confirm) {
+      await wait(900);
+      if (confirm !== true) return { error: 'Deleting needs your confirmation. Nothing was moved.' };
+      const pick = shots.filter(x => (ids || []).includes(x.id));
+      if (!pick.length) return { error: 'No screenshot is selected.' };
+      const bytes = pick.reduce((a, x) => a + x.size, 0);
+      pick.forEach(x => {
+        shots.splice(shots.indexOf(x), 1);
+        const k = suggestions.findIndex(s => s.id === x.id);
+        if (k >= 0) suggestions.splice(k, 1);
+      });
+      const id = nextBatch++;
+      bin.push({ id, label: `Clean: ${pick.length} files`, started_at: now(), items: pick.length, bytes });
+      return { batch_id: id, recycled: pick.length, bytes, skipped: [], error: null };
     },
     async screens_forget(confirm) {
       await wait(400);

@@ -44,6 +44,12 @@ Sizes are bytes (int). Times are unix seconds (float) or null.
   - Only a real `true` (or the string "true") turns it on.
   - It writes only `HKCU\…\CurrentVersion\Run\Linis` = `"<Linis.exe>" --tray`. Sandbox mode keeps it in memory.
 
+### Window look
+- `ui_prefs()` returns the saved settings, or `{}` (also when the file is missing or broken).
+- `ui_prefs_set(prefs)` merges and saves, then returns the saved settings; `{error}` if nothing valid was sent.
+  - Only `{"mascot": {"x", "y"}}` is kept: where Walis sits, as fractions 0..1 of the free space in the window. Other keys and values outside 0..1 are dropped.
+  - Saved in `~/.linis/ui.json`, because the window's own storage is wiped when it closes.
+
 ## Storage
 - `storage_report(refresh=false)` returns `{"created_at", "sections": [{"title", "rows": [{"path", "size", "hint", "estimated"}]}]}`
 - `folder(path)` returns `{"path", "parent", "summary", "size", "items": [{"name", "path", "is_dir", "size", "summary", "can_clean", "estimated"}]}`. Read-only. Folders come first, biggest first.
@@ -119,6 +125,8 @@ own thread with its own SQLite connection. Progress is kept in a lock-protected 
   `id` is the file id that `mark`/`unmark`/`set_checked` take. `kept_reason` set means it is never suggested (`suggestion` is then null and the page shows no tick box).
   `thumb` is a `file:///` URI of a cached 256 px JPEG (`~/.linis/thumbs`), made lazily for the first 300 items; null after that or if the picture can't be read. `folder` is only for `open_target` ("Open folder").
 - `screens_forget(confirm)` requires `confirm == "forget"` (typed by the user; case and surrounding spaces are ignored). It erases the stored text, captions, tags and thumbnails, then refreshes the suggestions. The screenshots themselves are untouched. Returns `{"forgotten": n}`. Refused while a run is going.
+- `screens_delete_preview(ids)` takes screenshot file ids (never paths) and returns `{"items": [{"id", "path", "size", "reason"}], "total", "big_batch"}` like `clean_preview`; an item with a `reason` will not move. Changes nothing. An empty list or an id that is not a screenshot Linis knows is an error.
+- `screens_delete(ids, confirm)` requires `confirm === true`. It re-checks those ids (same safety rules and Recycle Bin capacity as `clean`; one copy of an exact duplicate always stays) and moves only them to the Recycle Bin as one batch, so `undo` brings them back. Ticks made elsewhere are not touched and not cleaned. Returns `{"batch_id", "recycled", "bytes", "skipped": [{"path", "reason"}], "error"}`. Refused while an analysis is running.
 
 ## Chat
 `chat_start(text)` → `{started}` then `chat_progress()` → `{running, partial, reply}` (poll; `reply` is the `chat` shape) show the answer as it's written; `chat_warm()` loads the model early. `chat(text)` returns `{"text", "tables": [{"title", "columns", "rows"}], "pending_action": {"kind", "app", "target", "summary", "needs_typed_name", "options"} | null, "overrides": [{"id", "name", "evidence"}], "model"}`

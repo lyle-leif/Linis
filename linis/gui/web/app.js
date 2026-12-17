@@ -131,12 +131,15 @@
     if (!a || typeof a[method] !== 'function') {
       return { error: `Linis isn't ready yet (${method} is not available). Try again in a moment.` };
     }
+    mascot.before(method);
+    let r;
     try {
-      const r = await a[method](...args);
-      return r ?? {};
+      r = (await a[method](...args)) ?? {};
     } catch (e) {
-      return { error: `Something went wrong talking to Linis: ${e && e.message ? e.message : e}` };
+      r = { error: `Something went wrong talking to Linis: ${e && e.message ? e.message : e}` };
     }
+    mascot.after(method, r);
+    return r;
   }
 
   /** Call and show {error} as a toast. Returns null on error. */
@@ -156,6 +159,8 @@
       h('div', { text }),
       h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Dismiss', html: ICON.close, onclick: () => t.remove() }));
     box.appendChild(t);
+    if (kind === 'error') mascot.flash('oops');
+    else if (kind === 'ok') mascot.flash('done');
     while (box.children.length > 5) box.firstChild.remove();
     setTimeout(() => t.remove(), ms || (kind === 'error' ? 9000 : 5500));
   }
@@ -366,7 +371,7 @@
     apps: { data: null, q: '', sort: 'total', dir: -1, selected: null },
     clean: { items: null, filters: { high: true, medium: true, low: false } },
     bin: { filter: null },
-    screens: { status: null, list: null, tag: null, q: '', progress: null, watching: false },
+    screens: { status: null, list: null, tag: null, q: '', progress: null, watching: false, sel: null },
     // Temporary files & caches (top of the Clean page). Ids only ever go back to Python.
     temp: {
       plan: null, loaded: false, open: false, settings: null, days: 7, dest: 'permanent',
@@ -392,14 +397,31 @@
   function go(page, params = {}) {
     if (!PAGES[page]) return;
     if (page !== 'apps') drawer.close();
+    if (page !== 'screens') state.screens.sel = null;     // leaving the page ends select mode
     state.page = page;
     $$('.nav button').forEach(b => {
       if (b.dataset.page === page) b.setAttribute('aria-current', 'page');
       else b.removeAttribute('aria-current');
     });
+    moveGlider();
     PAGE_ORDER.forEach(p => { $(`#page-${p}`).hidden = p !== page; });
     $('#main').scrollTop = 0;
     PAGES[page].load(params);
+  }
+
+  /** Slide the bubble in the top nav behind the current page's button. */
+  function moveGlider() {
+    const glider = $('.nav-glider');
+    const b = $('.nav button[aria-current="page"]');
+    if (!glider || !b) return;
+    const nav = b.parentElement;
+    const r = b.getBoundingClientRect(), n = nav.getBoundingClientRect();
+    glider.style.width = `${r.width}px`;
+    glider.style.transform = `translateX(${r.left - n.left - nav.clientLeft}px)`;
+    if (!glider.classList.contains('ready')) {
+      // first placement: appear in place instead of sliding in from the left
+      requestAnimationFrame(() => glider.classList.add('ready'));
+    }
   }
 
   function pageHead(id, title, sub, ...right) {
@@ -2553,7 +2575,7 @@
     const foot = h('div', { class: 'shots-foot', id: 'shots-foot' });
 
     clear(root, screensHead(), statusCard,
-      h('div', { class: 'toolbar shots-filters' }, search, count),
+      h('div', { class: 'toolbar shots-filters' }, search, count, h('div', { class: 'toolbar', id: 'shots-tools' })),
       h('div', { style: { margin: '10px 0 14px' } }, chips),
       grid, foot);
     fillShots();
@@ -2578,6 +2600,7 @@
     const grid = $('#shots-grid');
     const count = $('#shots-count');
     if (!grid) return;
+    if (S.sel) { const here = new Set(items.map(i => i.id)); [...S.sel].forEach(id => { if (!here.has(id)) S.sel.delete(id); }); }
     count.textContent = (S.q || S.tag) ? `${plural(items.length, 'screenshot')} shown` : '';
     if (!items.length) {
       let msg;
@@ -2589,6 +2612,35 @@
     } else {
       clear(grid, items.map(shotCard));
     }
+    shotTools();
+    updateShotsFoot();
+  }
+
+  /** Select / Select all / Clear / Cancel. Checkboxes exist only while select mode is on. */
+  function shotTools() {
+    const S = state.screens, box = $('#shots-tools');
+    if (!box) return;
+    const items = (S.list && S.list.items) || [];
+    if (!S.sel) {
+      clear(box, h('button', { class: 'btn', type: 'button', disabled: !items.length,
+        title: 'Tick screenshots, then delete them together', onclick: () => { S.sel = new Set(); fillShots(); } }, 'Select'));
+      return;
+    }
+    clear(box,
+      h('button', { class: 'btn', type: 'button', disabled: !items.length, onclick: () => { items.forEach(i => S.sel.add(i.id)); fillShots(); } }, 'Select all shown'),
+      h('button', { class: 'btn ghost', type: 'button', disabled: !S.sel.size, onclick: () => { S.sel.clear(); fillShots(); } }, 'Clear'),
+      h('button', { class: 'btn ghost', type: 'button', onclick: () => { S.sel = null; fillShots(); } }, 'Cancel'));
+  }
+
+  function toggleShot(it, card, on) {
+    const S = state.screens;
+    if (!S.sel) return;
+    const now = on === undefined ? !S.sel.has(it.id) : !!on;
+    if (now) S.sel.add(it.id); else S.sel.delete(it.id);
+    card.classList.toggle('selected', now);
+    const box = card.querySelector('.shot-sel');
+    if (box) box.checked = now;
+    shotTools();
     updateShotsFoot();
   }
 
@@ -2628,10 +2680,14 @@
   }
 
   function shotCard(it) {
+    const S = state.screens;
     const on = !!(it.marked && it.checked);
-    const open = () => openShotDetail(it);
-    const card = h('div', { class: 'shot' + (on ? ' ticked' : '') + (it.kept_reason ? ' kept' : it.suggestion ? ' suggested' : ''), 'data-id': it.id },
-      h('button', { class: 'shot-thumb', type: 'button', 'aria-label': `Details for ${it.name}`, onclick: (e) => { e.stopPropagation(); open(); } },
+    const picked = !!(S.sel && S.sel.has(it.id));
+    const open = () => (S.sel ? toggleShot(it, card) : openShotDetail(it));
+    const card = h('div', { class: 'shot' + (on ? ' ticked' : '') + (S.sel ? ' selectable' : '') + (picked ? ' selected' : '') + (it.kept_reason ? ' kept' : it.suggestion ? ' suggested' : ''), 'data-id': it.id },
+      S.sel ? h('input', { type: 'checkbox', class: 'shot-sel', checked: picked, 'aria-label': `Select ${it.name}`,
+        onclick: e => e.stopPropagation(), onchange: e => toggleShot(it, card, e.target.checked) }) : null,
+      h('button', { class: 'shot-thumb', type: 'button', 'aria-label': S.sel ? `Select ${it.name}` : `Details for ${it.name}`, onclick: (e) => { e.stopPropagation(); open(); } },
         shotThumb(it)),
       h('div', { class: 'shot-body' },
         h('div', { class: 'shot-name', title: it.name, text: it.name }),
@@ -2639,7 +2695,7 @@
         it.caption ? h('div', { class: 'shot-cap', text: it.caption }) : null,
         tagPills(it.tags),
         shotWhy(it),
-        shotTick(it)));
+        S.sel ? null : shotTick(it)));
     card.addEventListener('click', open);
     return card;
   }
@@ -2676,7 +2732,18 @@
   function updateShotsFoot() {
     const foot = $('#shots-foot');
     if (!foot) return;
-    const t = (state.screens.list && state.screens.list.ticked) || { count: 0, bytes: 0 };
+    const S = state.screens;
+    if (S.sel) {
+      const items = (S.list && S.list.items) || [];
+      const ids = items.filter(i => S.sel.has(i.id)).map(i => i.id);
+      const bytes = sum(items.filter(i => S.sel.has(i.id)));
+      clear(foot,
+        h('span', {}, h('b', { text: plural(ids.length, 'screenshot') }), h('span', { class: 'muted', text: ` selected${ids.length ? ` · ${size(bytes)}` : ''}` })),
+        h('button', { class: 'btn danger', type: 'button', disabled: !ids.length, onclick: () => deleteShots(ids) }, 'Delete selected…'),
+        h('span', { class: 'muted small', text: 'They go to the Recycle Bin. Undo brings them back.' }));
+      return;
+    }
+    const t = (S.list && S.list.ticked) || { count: 0, bytes: 0 };
     clear(foot,
       h('span', {}, h('b', { text: plural(t.count, 'screenshot') }), h('span', { class: 'muted', text: ` ticked${t.count ? ` · ${size(t.bytes)}` : ''}` })),
       h('button', { class: 'btn small' + (t.count ? ' primary' : ''), type: 'button', onclick: () => go('clean') }, 'Go to Clean →'),
@@ -2705,10 +2772,58 @@
     const foot = h('div', { class: 'drawer-foot' },
       it.folder ? h('button', { class: 'btn', type: 'button', onclick: () => call('open_target', it.folder) },
         h('span', { html: ICON.open, style: { display: 'inline-flex' } }), 'Open folder') : null,
+      h('button', { class: 'btn danger', type: 'button', onclick: () => { drawer.close(); deleteShots([it.id]); } }, 'Delete…'),
       h('button', { class: 'btn ghost', type: 'button', onclick: () => drawer.close() }, 'Close'));
     clear(el, h('div', { class: 'drawer-head' }, h('h2', { id: 'drawer-title', text: it.name }), closeBtn), body, foot);
     drawer.open();
     closeBtn.focus();
+  }
+
+  /** Move these screenshots (ids only, never paths) to the Recycle Bin after a look at the list. */
+  async function deleteShots(ids) {
+    if (!ids.length) return;
+    const m = openModal({ title: ids.length === 1 ? 'Delete this screenshot?' : `Delete ${ids.length} screenshots?`, wide: true });
+    m.set(spinnerLine('Checking them again…'));
+    m.buttons([{ label: 'Cancel', onClick: () => m.close() }]);
+    const p = await call('screens_delete_preview', ids);
+    if (!p) { m.close(); return; }
+    const items = p.items || [];
+    const go_ = items.filter(i => !i.reason), skip = items.filter(i => i.reason);
+    if (!go_.length) {
+      m.set(h('p', { text: 'None of these can be moved right now:' }),
+        h('div', { class: 'scroll' }, pathList(skip, { reasonKey: 'reason' })));
+      m.buttons([{ label: 'Close', kind: 'primary', onClick: () => m.close() }]);
+      return;
+    }
+    m.set(
+      h('p', { text: 'These will be moved to the Recycle Bin. You can bring them back with Undo.' }),
+      h('div', { class: 'scroll' }, pathList(go_)),
+      h('div', { class: 'total-line' }, h('span', { text: 'Total' }), h('span', { text: size(p.total) })),
+      skip.length ? [h('div', { class: 'sub-h', text: `Skipped — ${plural(skip.length, 'file')}` }), h('div', { class: 'scroll' }, pathList(skip, { reasonKey: 'reason' }))] : null,
+      p.big_batch ? h('div', { class: 'note amber', style: { marginTop: '12px' } }, h('strong', { text: 'This is a big batch. ' }), 'Take a moment to look through the list before you go on.') : null);
+    m.buttons([
+      { label: 'Cancel', onClick: () => m.close() },
+      {
+        label: `Move ${plural(go_.length, 'file')} (${size(p.total)}) to the Recycle Bin`, kind: 'primary', onClick: async () => {
+          m.set(h('div', { class: 'wait', role: 'status' }, h('span', { class: 'spinner big', 'aria-hidden': 'true' }), h('b', { text: 'Moving to the Recycle Bin…' })));
+          m.buttons([]);
+          m.setBusy(true);
+          const r = await callRaw('screens_delete', go_.map(i => i.id), true);
+          m.setBusy(false);
+          m.close();
+          if (!r || (r.error && !r.batch_id)) toast(String(r && r.error || 'Deleting failed. Nothing was moved.'), 'error');
+          else {
+            toast(`Moved ${plural(r.recycled || 0, 'screenshot')} (${size(r.bytes)}) to the Recycle Bin. Undo can bring them back.` +
+              ((r.skipped || []).length ? `\n${r.skipped.length} skipped.` : ''), 'ok', 8000);
+            if (r.error) toast(String(r.error), 'warn', 9000);
+          }
+          state.screens.sel = null;
+          state.clean.items = null;
+          afterClean();
+          if (state.page === 'screens') loadScreens();
+        },
+      },
+    ]);
   }
 
   async function startScreens(textOnly) {
@@ -2952,7 +3067,7 @@
     scrollChat();
     $('#chat-input').focus();
     if ((r.overrides || []).length) await handleOverrides(r.overrides);
-    if (pa) handlePending(pa);
+    if (pa) { mascot.flash('point', 6000); handlePending(pa); }
     else refreshBadges();
   }
 
@@ -3072,6 +3187,153 @@
     return out.join('');
   }
 
+  // ================================================================== mascot (Walis)
+  // Sits in a corner, apart from the nav. Drag it (mouse or touch) or, when it
+  // has focus, move it with the arrow keys. Its place is saved through the API
+  // as fractions of the window, because the window's own storage is wiped on close.
+  const mascot = (() => {
+    const POSES = ['sit', 'wave', 'listen', 'think', 'point', 'vacuum', 'search', 'done', 'caution', 'oops', 'sleep'];
+    const MARGIN = 8, STEP = 16, DRAG_MIN = 4;
+    let el = null, img = null, pos = null;   // pos: {x, y} as fractions of the free space; null = default corner
+
+    const room = () => ({ w: Math.max(0, innerWidth - el.offsetWidth - 2 * MARGIN), h: Math.max(0, innerHeight - el.offsetHeight - 2 * MARGIN) });
+    const clamp01 = v => Math.min(1, Math.max(0, v));
+
+    function place() {
+      if (!el || !pos) return;
+      const r = room();
+      el.style.left = `${MARGIN + clamp01(pos.x) * r.w}px`;
+      el.style.top = `${MARGIN + clamp01(pos.y) * r.h}px`;
+      el.style.bottom = 'auto';
+    }
+
+    function setPx(left, top) {
+      const r = room();
+      pos = { x: r.w ? clamp01((left - MARGIN) / r.w) : 0, y: r.h ? clamp01((top - MARGIN) / r.h) : 1 };
+      place();
+    }
+
+    let saveTimer = null;
+    function save() {               // once the movement stops, not on every key repeat
+      clearTimeout(saveTimer);
+      saveTimer = setTimeout(() => {
+        if (pos) callRaw('ui_prefs_set', { mascot: { x: +pos.x.toFixed(4), y: +pos.y.toFixed(4) } });
+      }, 300);
+    }
+
+    function pose(name) {
+      if (!img || !POSES.includes(name)) return;
+      el.dataset.pose = name;
+      img.onload = () => { img.hidden = false; el.classList.add('has-art'); };
+      img.onerror = () => { img.hidden = true; el.classList.remove('has-art'); };
+      img.src = `mascot/${name}.png`;
+    }
+
+    /* What Walis is doing, most important first: a danger button is on screen,
+     * then a reaction (done, oops…), then running work, then sit or sleep. */
+    const SLEEP_AFTER = 120000;
+    const WHILE_CALLING = {
+      scan: 'search', clean: 'vacuum', app_uninstall: 'vacuum', force_remove: 'vacuum',
+      move_leftovers: 'vacuum', bin_purge: 'vacuum',
+    };
+    const WHILE_RUNNING = {          // long jobs: the page polls these until running is false
+      temp_scan_progress: 'search', screens_progress: 'search', temp_clean_progress: 'vacuum',
+      caches_progress: 'vacuum', hidden_progress: 'vacuum', chat_progress: 'think',
+    };
+    const busy = new Map();          // method -> pose
+    let caution = false, reaction = null, reactionTimer = null, sleepTimer = null, asleep = false;
+
+    function update() {
+      const work = [...busy.values()];
+      const next = caution ? 'caution'
+        : reaction || ['vacuum', 'search', 'think'].find(p => work.includes(p)) || (asleep ? 'sleep' : 'sit');
+      if (el && el.dataset.pose !== next) pose(next);
+    }
+
+    function flash(name, ms = 4000) {
+      clearTimeout(reactionTimer);
+      reaction = name;
+      wake();
+      reactionTimer = setTimeout(() => { reaction = null; update(); }, ms);
+    }
+
+    function wake() {
+      asleep = false;
+      clearTimeout(sleepTimer);
+      sleepTimer = setTimeout(() => { asleep = true; update(); }, SLEEP_AFTER);
+      update();
+    }
+
+    function before(method) {
+      if (WHILE_CALLING[method]) { busy.set(method, WHILE_CALLING[method]); wake(); }
+    }
+
+    function after(method, r) {
+      if (WHILE_CALLING[method]) busy.delete(method);
+      else if (WHILE_RUNNING[method]) {
+        if (r && r.running) busy.set(method, WHILE_RUNNING[method]); else busy.delete(method);
+      } else return;
+      update();
+    }
+
+    function onClick() { flash('wave', 2500); }
+
+    function init() {
+      el = $('#mascot');
+      img = $('#mascot-art');
+      if (!el) return;
+      POSES.forEach(p => { new Image().src = `mascot/${p}.png`; });   // no flicker on a pose change
+      flash('wave', 3000);
+
+      new MutationObserver(() => { caution = !!$('#modals .modal-foot .btn.danger'); update(); })
+        .observe($('#modals'), { childList: true, subtree: true });
+      ['pointerdown', 'pointermove', 'keydown'].forEach(t => addEventListener(t, () => { if (asleep) wake(); else { clearTimeout(sleepTimer); sleepTimer = setTimeout(() => { asleep = true; update(); }, SLEEP_AFTER); } }, { passive: true }));
+      document.addEventListener('input', e => { if (e.target.closest && e.target.closest('.chat-input')) flash('listen', 2500); });
+
+      let drag = null;
+      el.addEventListener('pointerdown', e => {
+        if (e.button !== 0) return;
+        const rect = el.getBoundingClientRect();
+        drag = { id: e.pointerId, sx: e.clientX, sy: e.clientY, dx: e.clientX - rect.left, dy: e.clientY - rect.top, moved: false };
+        el.setPointerCapture(e.pointerId);
+        e.preventDefault();
+      });
+      el.addEventListener('pointermove', e => {
+        if (!drag || e.pointerId !== drag.id) return;
+        if (!drag.moved && Math.hypot(e.clientX - drag.sx, e.clientY - drag.sy) < DRAG_MIN) return;
+        if (!drag.moved) { drag.moved = true; el.classList.add('dragging'); }
+        setPx(e.clientX - drag.dx, e.clientY - drag.dy);
+      });
+      const end = e => {
+        if (!drag || e.pointerId !== drag.id) return;
+        const moved = drag.moved;
+        drag = null;
+        el.classList.remove('dragging');
+        if (el.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId);
+        if (moved) save(); else if (e.type === 'pointerup') onClick();
+      };
+      el.addEventListener('pointerup', end);
+      el.addEventListener('pointercancel', end);
+
+      el.addEventListener('keydown', e => {
+        const d = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+        if (!d) return;
+        e.preventDefault();
+        const rect = el.getBoundingClientRect();
+        setPx(rect.left + d[0] * STEP, rect.top + d[1] * STEP);
+        save();
+      });
+
+      addEventListener('resize', place);
+      callRaw('ui_prefs').then(p => {
+        const m = p && !p.error && p.mascot;
+        if (m && Number.isFinite(m.x) && Number.isFinite(m.y)) { pos = { x: clamp01(m.x), y: clamp01(m.y) }; place(); }
+      });
+    }
+
+    return { init, pose, flash, before, after };
+  })();
+
   // ================================================================== boot
   let started = false;
   function start() {
@@ -3079,6 +3341,13 @@
     if (!api()) return;
     started = true;
     $$('.nav button').forEach(b => b.addEventListener('click', () => go(b.dataset.page)));
+    // badges and spinners change a button's width: keep the bubble lined up
+    if (window.ResizeObserver) {
+      const ro = new ResizeObserver(() => moveGlider());
+      $$('.nav button').forEach(b => ro.observe(b));
+    }
+    addEventListener('resize', moveGlider);
+    mascot.init();
     $('#drawer-backdrop').addEventListener('click', () => drawer.close());
     go('overview');
   }
@@ -3107,7 +3376,7 @@
   }
 
   // expose a little for debugging in the dev console
-  window.Linis = { go, call, state, toast };
+  window.Linis = { go, call, state, toast, mascot };
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
   else boot();

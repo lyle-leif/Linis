@@ -32,7 +32,7 @@ linis = "linis.cli.entry:run"
 include = ["linis*"]
 
 [tool.setuptools.package-data]
-"linis.gui" = ["web/*", "assets/*", "API.md"]
+"linis.gui" = ["web/*", "web/mascot/*", "assets/*", "API.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

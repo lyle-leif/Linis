@@ -37,6 +37,8 @@ OPEN_OK_EXACT = {"shell:RecycleBinFolder"}
 TEMP_PAGE_ROWS = 500      # temp items sent to the page (biggest first); the rest are counted, ids stay stable
 TEMP_SOURCES = 12
 TEMP_IN_USE = 20
+UI_PREFS_FILE = "ui.json"   # window look settings (mascot place); in ~/.linis, survives the wiped webview profile
+_UI_PREFS_LOCK = threading.Lock()
 ASK_TIMEOUT = 600         # seconds a job waits for the user's yes/no (then: no)
 CACHES_TTL = 600          # seconds caches_list keeps its answer (dropped after a clear)
 HIDDEN_TTL = 30           # seconds hidden_list keeps its answer
@@ -702,6 +704,45 @@ class Api:
         with self._sc_lock:
             self._sc.update(kw)
 
+    # ------------------------------------------------------------------ window look (mascot place)
+    @staticmethod
+    def _clean_prefs(prefs: Any) -> dict:
+        """Keep only what the page may store: ``mascot`` = ``{x, y}``, each a fraction 0..1."""
+        out: dict = {}
+        m = prefs.get("mascot") if isinstance(prefs, dict) else None
+        if isinstance(m, dict):
+            try:
+                x, y = float(m["x"]), float(m["y"])
+            except (KeyError, TypeError, ValueError):
+                return out
+            if 0.0 <= x <= 1.0 and 0.0 <= y <= 1.0:
+                out["mascot"] = {"x": round(x, 4), "y": round(y, 4)}
+        return out
+
+    def ui_prefs(self) -> dict:
+        """The window's saved look settings, or ``{}``. A missing or broken file is ``{}``."""
+        try:
+            data = json.loads((self._ctx.data_dir / UI_PREFS_FILE).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return self._clean_prefs(data)
+
+    def ui_prefs_set(self, prefs: Any) -> dict:
+        """Merge ``prefs`` into the saved settings. Unknown keys and bad values are dropped."""
+        new = self._clean_prefs(prefs)
+        if not new:
+            return {"error": "Nothing to save."}
+        try:
+            with _UI_PREFS_LOCK:          # the window may call from several threads at once
+                merged = {**self.ui_prefs(), **new}
+                self._ctx.data_dir.mkdir(parents=True, exist_ok=True)
+                tmp = self._ctx.data_dir / (UI_PREFS_FILE + ".tmp")
+                tmp.write_text(json.dumps(merged), encoding="utf-8")
+                os.replace(tmp, self._ctx.data_dir / UI_PREFS_FILE)
+        except OSError as e:
+            return {"error": f"Couldn't save the window settings ({type(e).__name__})."}
+        return merged
+
     # ------------------------------------------------------------------ setup / start with Windows
     def setup_check(self) -> dict:
         """What the optional AI parts need (Ollama, models, OCR), with the exact command to fix each.
@@ -858,6 +899,48 @@ class Api:
             n = screens.forget(self._ctx, self.conn)
             evidence.refresh(self._ctx, self.conn)      # drop the screenshot suggestions too
             return {"forgotten": n}
+        return self._run(go)
+
+    def _screen_ids(self, ids) -> list[int]:
+        """Ids the page picked, kept only if they are screenshots Linis knows (the page never sends paths)."""
+        try:
+            want = sorted({int(i) for i in (ids or [])})
+        except (TypeError, ValueError):
+            raise GuiError("Those screenshots couldn't be read. Nothing was changed.")
+        if not want:
+            raise GuiError("No screenshot is selected.")
+        if len(want) > 5000:
+            raise GuiError("Too many screenshots at once. Select fewer.")
+        known = set()
+        for n in range(0, len(want), 500):
+            chunk = want[n:n + 500]
+            known.update(r[0] for r in self.conn.execute(
+                f"SELECT file_id FROM screens WHERE file_id IN ({','.join('?' * len(chunk))})", chunk))
+        if known != set(want):
+            raise GuiError("One of those isn't a screenshot Linis knows. Scan again. Nothing was changed.")
+        return want
+
+    def screens_delete_preview(self, ids: list[int]) -> dict:
+        def go():
+            plan = cleanup.plan_clean(self._ctx, self.conn, only=self._screen_ids(ids))
+            items = [{"id": i.file_id, "path": i.path, "size": i.size, "reason": None} for i in plan.items]
+            items += [{"id": i.file_id, "path": i.path, "size": i.size, "reason": i.reason} for i in plan.dropped]
+            return {"items": items, "total": plan.total, "big_batch": plan.big_batch}
+        return self._run(go)
+
+    def screens_delete(self, ids: list[int], confirm: bool = False) -> dict:
+        """Move just these screenshots to the Recycle Bin (Undo brings them back). Ticks elsewhere stay as they are."""
+        def go():
+            if confirm is not True:
+                raise GuiError("Deleting needs your confirmation. Nothing was moved.")
+            if self._sc_running():
+                raise GuiError("Screenshots are being analyzed. Cancel that first. Nothing was moved.")
+            plan = cleanup.plan_clean(self._ctx, self.conn, only=self._screen_ids(ids))
+            if not plan.items:
+                raise GuiError("None of those can be moved right now. Nothing was moved.")
+            res = cleanup.execute_clean(self._ctx, self.conn, plan)
+            return {"batch_id": res.batch_id, "recycled": len(res.recycled), "bytes": res.total,
+                    "skipped": [{"path": i.path, "reason": i.reason} for i in res.skipped], "error": res.error}
         return self._run(go)
 
     # ------------------------------------------------------------------ assistant

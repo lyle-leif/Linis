@@ -308,14 +308,31 @@ def _recheck(ctx: Context, conn: sqlite3.Connection, it: PlanItem, batch_ids: se
     return None
 
 
-def plan_clean(ctx: Context, conn: sqlite3.Connection) -> CleanPlan:
-    rows = conn.execute(
-        """SELECT m.file_id, f.path, f.size, f.onedrive, f.mtime_ns, f.partial_hash, k.path AS keeper_path
-           FROM marks m JOIN files f ON f.id = m.file_id
-           LEFT JOIN suggestions s ON s.file_id = m.file_id
-           LEFT JOIN files k ON k.id = s.keeper_id
-           WHERE m.checked = 1 ORDER BY f.size"""
-    ).fetchall()
+def plan_clean(ctx: Context, conn: sqlite3.Connection, only: list[int] | None = None) -> CleanPlan:
+    """Everything ticked, or (``only``) just these file ids whether ticked or not.
+
+    ``only`` writes no marks and leaves other ticks alone; it goes through the very same
+    re-checks and Recycle Bin capacity rules, and ``execute_clean`` re-checks it again."""
+    if only is None:
+        rows = conn.execute(
+            """SELECT m.file_id, f.path, f.size, f.onedrive, f.mtime_ns, f.partial_hash, k.path AS keeper_path
+               FROM marks m JOIN files f ON f.id = m.file_id
+               LEFT JOIN suggestions s ON s.file_id = m.file_id
+               LEFT JOIN files k ON k.id = s.keeper_id
+               WHERE m.checked = 1 ORDER BY f.size"""
+        ).fetchall()
+    else:
+        ids = sorted({int(i) for i in only})
+        rows = []
+        for n in range(0, len(ids), 500):
+            chunk = ids[n:n + 500]
+            rows += conn.execute(
+                f"""SELECT f.id AS file_id, f.path, f.size, f.onedrive, f.mtime_ns, f.partial_hash,
+                           k.path AS keeper_path
+                    FROM files f LEFT JOIN suggestions s ON s.file_id = f.id
+                    LEFT JOIN files k ON k.id = s.keeper_id
+                    WHERE f.id IN ({",".join("?" * len(chunk))})""", chunk).fetchall()
+        rows.sort(key=lambda r: r["size"])
     plan = CleanPlan(storage_sense=recyclebin.storage_sense())
     batch_ids = {r["file_id"] for r in rows}
     candidates = []

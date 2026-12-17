@@ -69,11 +69,11 @@ def shots(ctx) -> Path:
 
 
 def fake_ocr(path: str) -> str:
-    return SHOTS[os.path.basename(path)][0]
+    return SHOTS.get(os.path.basename(path), SHOTS["Screenshot meme.png"])[0]
 
 
 def fake_describe(path: str, text: str, model: str) -> dict:
-    return dict(SHOTS[os.path.basename(path)][1])
+    return dict(SHOTS.get(os.path.basename(path), SHOTS["Screenshot meme.png"])[1])
 
 
 def _make(ctx, **extra) -> Api:
@@ -230,3 +230,49 @@ def test_forget_needs_the_typed_word(api, ctx):
     assert st["analyzed"] == 0 and st["suggested"] == 0 and not thumbs.exists()
     assert api.screens_list()["items"] == []
     assert all(p.exists() for p in Path(ctx.folders["Screenshots"]).iterdir())   # pictures untouched
+
+
+def _ids(api, *names):
+    items = {i["name"]: i["id"] for i in api.screens_list()["items"]}
+    return [items[n] for n in names]
+
+
+def test_delete_selected_moves_only_those_and_undo_restores(api, shots):
+    _analyze(api)
+    pick = _ids(api, "Screenshot meme.png", "Screenshot quiz.png")
+    other = _ids(api, "Screenshot article a.png")
+    assert api.mark(other)["marked"] == other     # ticked on the Clean page; must not be cleaned here
+    pre = api.screens_delete_preview(pick)
+    assert [i["reason"] for i in pre["items"]] == [None, None] and pre["total"] > 0
+    assert (shots / "Screenshot meme.png").exists()            # a preview moves nothing
+    assert "error" in api.screens_delete(pick) and "error" in api.screens_delete(pick, "yes")
+    assert (shots / "Screenshot quiz.png").exists()            # no confirmation, nothing moved
+    r = api.screens_delete(pick, True)
+    assert r["recycled"] == 2 and not r["skipped"] and not r["error"]
+    assert not (shots / "Screenshot meme.png").exists() and not (shots / "Screenshot quiz.png").exists()
+    assert (shots / "Screenshot article a.png").exists()       # a tick elsewhere is not cleaned
+    assert {i["name"] for i in api.screens_list()["items"]} == set(SHOTS) - {"Screenshot meme.png", "Screenshot quiz.png"}
+    u = api.undo(r["batch_id"])
+    assert len(u["restored"]) == 2 and not u["failed"]
+    assert (shots / "Screenshot meme.png").exists() and (shots / "Screenshot quiz.png").exists()
+
+
+def test_delete_refuses_unknown_empty_and_last_exact_copy(api, shots):
+    import shutil
+    shutil.copy2(shots / "Screenshot meme.png", shots / "Screenshot meme copy.png")   # exact same bytes
+    _analyze(api)
+    for bad in ([], None, ["x"], [999999]):
+        assert "error" in api.screens_delete_preview(bad)
+        assert "error" in api.screens_delete(bad, True)
+    both = _ids(api, "Screenshot meme.png", "Screenshot meme copy.png")
+    pre = api.screens_delete_preview(both)
+    assert sorted(bool(i["reason"]) for i in pre["items"]) == [False, True]   # one copy must stay
+    r = api.screens_delete(both, True)
+    assert r["recycled"] == 1
+    assert (shots / "Screenshot meme.png").exists() != (shots / "Screenshot meme copy.png").exists()
+
+
+def test_delete_sends_ids_and_returns_no_surprises(api, shots):
+    _analyze(api)
+    pre = api.screens_delete_preview(_ids(api, "Screenshot meme.png"))
+    assert set(pre) == {"items", "total", "big_batch"}
