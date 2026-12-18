@@ -4,7 +4,9 @@
 
 ## The app
 
-![Linis desktop app: overview, temporary files, suggestions, apps, storage and the assistant](docs/showreel-app.gif)
+The app shows what fills your drive, then lets you review before anything moves. Walis, the assistant, answers in a chat bubble on any page and asks yes or no before it does anything. It comes in a green or a black-and-white look.
+
+![Linis desktop app: overview with what fills the drive, storage, apps, clean, screenshots, recycle bin, and the assistant asking yes or no](docs/showreel-app.gif)
 
 ## The command line
 
