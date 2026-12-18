@@ -16,6 +16,7 @@ from __future__ import annotations
 import inspect
 import json
 import os
+import re
 import shutil
 import threading
 import time
@@ -69,6 +70,53 @@ def _accepts(fn: Callable, kwargs: dict) -> dict:
     if any(p.kind is p.VAR_KEYWORD for p in params.values()):
         return dict(kwargs)
     return {k: v for k, v in kwargs.items() if k in params}
+
+
+def disk_breakdown(rep, used: int) -> list[dict]:
+    """What fills the used space, grouped for the Overview bar, biggest first.
+
+    Built only from the SAVED storage report (nothing is measured here). The ``Whole drive``
+    section gives Windows and other top-level folders; the Program Files, ProgramData, profile and
+    AppData sections give the rest. Whatever the report did not measure (hibernation and page
+    files, restore points) is "System & hidden", never negative."""
+    if not rep:
+        return []
+    secs = {s.title.split(" (")[0].lower(): s for s in rep.sections}
+    ext = re.compile(r"\.[a-z0-9]{2,4}$", re.I)
+    groups: dict[str, dict] = {}
+
+    def add(key: str, label: str, hint: str, size: int, path: str | None) -> None:
+        if size > 0:
+            g = groups.setdefault(key, {"key": key, "label": label, "hint": hint, "bytes": 0, "path": path})
+            g["bytes"] += size
+
+    whole = secs.get("whole drive")
+    taken = {"users", "windows", "program files", "program files (x86)", "programdata"}
+    if whole:
+        for e in whole.entries:
+            name = os.path.basename(e.path.rstrip("\\/")).lower()
+            if name == "windows":
+                add("windows", "Windows", "System files. Leave them alone.", e.size, e.path)
+            elif name not in taken and not ext.search(name):
+                add("other", "Other folders", "Other folders in the drive's root", e.size, None)
+    for t in ("program files", "program files (x86)", "programdata"):
+        s = secs.get(t)
+        if s:
+            add("apps", "Apps", "Installed programs and their shared data", s.total,
+                (secs.get("program files") or s).path)
+    prof = secs.get("your profile")
+    local, roam = secs.get("appdata\\local"), secs.get("appdata\\roaming")
+    appdata = (local.total if local else 0) + (roam.total if roam else 0)
+    if prof:
+        add("files", "Your files", "Videos, downloads, documents and more", max(0, prof.total - appdata), prof.path)
+    if appdata:
+        add("appdata", "App data & caches", "Settings, caches and saved data of your apps", appdata,
+            (local or roam).path.rsplit("\\", 1)[0] if (local or roam) else None)
+    rest = used - sum(g["bytes"] for g in groups.values())
+    if rest > 0:
+        groups["hidden"] = {"key": "hidden", "label": "System & hidden",
+                            "hint": "Hibernation and page files, restore points", "bytes": rest, "path": None}
+    return sorted(groups.values(), key=lambda g: -g["bytes"])
 
 
 class _Ask:
@@ -259,7 +307,11 @@ class Api:
                         seen.add(f["path"])
                         uniq.append(f)
                 folders = uniq[:5]
-            self._saw(f["path"] for f in folders)
+            breakdown = disk_breakdown(srep, disk["used"])
+            if srep:
+                disk["breakdown"] = breakdown
+                disk["measured_at"] = srep.created_at
+            self._saw([f["path"] for f in folders] + [b["path"] for b in breakdown if b["path"]])
             for f in folders:
                 f["icon"] = self._uri(icons.folder_icon(self._ctx, f["path"]))
             for a, e in zip([a for a in (rep.apps if rep else []) if not (a.protected and "Windows" in a.protected)][:5], top_apps):

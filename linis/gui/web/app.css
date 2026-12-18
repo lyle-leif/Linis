@@ -269,19 +269,35 @@ code {
 .conf-line { display: grid; grid-template-columns: 70px 1fr auto; gap: 10px; align-items: center; font-variant-numeric: tabular-nums; }
 
 /* Overview: the drive card */
-.drive { display: flex; align-items: center; gap: 28px; flex-wrap: wrap; margin-bottom: 16px; }
-.drive-name { align-self: flex-start; min-width: 110px; }
-.drive-name h2 { font-size: 22px; }
-.drive-name .muted { font-style: italic; }
-.drive-figures { flex: 1; min-width: 300px; border-left: 1px solid var(--border-strong); padding-left: 28px; }
-.drive-stats { display: flex; flex-wrap: wrap; row-gap: 12px; }
-.drive-stat { padding: 0 26px; border-left: 1px solid var(--border-strong); }
-.drive-stat:first-child { padding-left: 0; border-left: 0; }
-.drive-stat .lab { color: var(--muted); display: flex; align-items: center; gap: 8px; }
-.drive-stat .lab i { width: 9px; height: 9px; border-radius: 50%; background: var(--accent); }
-.drive-stat.free .lab i { background: var(--muted); }
-.drive-stat .big { font-size: 30px; white-space: nowrap; }
-.drive-figures .btn { margin-top: 18px; }
+.drive { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 32px; padding: 28px; margin-bottom: 16px; border-radius: 20px;
+  background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 9%, var(--surface, var(--raised))) 0%, var(--surface, var(--raised)) 55%); }
+.drive.high { background: linear-gradient(135deg, color-mix(in srgb, var(--amber) 11%, var(--surface, var(--raised))) 0%, var(--surface, var(--raised)) 55%); }
+.drive.full { background: linear-gradient(135deg, color-mix(in srgb, var(--red) 11%, var(--surface, var(--raised))) 0%, var(--surface, var(--raised)) 55%); }
+.drive .ring { width: 156px; height: 156px; filter: drop-shadow(0 0 14px color-mix(in srgb, var(--accent) 35%, transparent)); }
+.drive.high .ring { filter: drop-shadow(0 0 14px color-mix(in srgb, var(--amber) 40%, transparent)); }
+.drive.full .ring { filter: drop-shadow(0 0 14px color-mix(in srgb, var(--red) 40%, transparent)); }
+.drive-main { min-width: 0; display: grid; gap: 14px; }
+.drive-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 12px; flex-wrap: wrap; }
+.drive-head h2 { font-size: 24px; display: inline; margin-right: 10px; }
+.pill { font-size: 12px; color: var(--muted); border: 1px solid var(--border-strong); border-radius: 999px; padding: 2px 10px; vertical-align: middle; }
+.drive-free { color: var(--muted); font-variant-numeric: tabular-nums; }
+.drive-free b { color: var(--text, inherit); font-size: 20px; font-weight: 600; }
+.dbar { display: flex; gap: 2px; height: 12px; border-radius: 999px; overflow: hidden; background: var(--raised); }
+.dbar span { display: block; min-width: 3px; height: 100%; }
+.dbar .plain { background: var(--accent); }
+.dlegend { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 20px; }
+.dleg-row { all: unset; box-sizing: border-box; width: 100%; display: grid; grid-template-columns: 10px minmax(0, 1fr) auto 42px; align-items: center; gap: 10px;
+  padding: 7px 8px; border-radius: 10px; cursor: pointer; font-variant-numeric: tabular-nums; }
+.dleg-row:hover { background: color-mix(in srgb, var(--accent) 9%, transparent); }
+.dleg-row:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.dleg-row i { width: 10px; height: 10px; border-radius: 3px; }
+.dleg-text { min-width: 0; display: grid; }
+.dleg-text b { font-weight: 600; }
+.dleg-text .sub { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dleg-row .num { text-align: right; }
+.drive-foot { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+@media (max-width: 1000px) { .drive { grid-template-columns: auto minmax(0, 1fr); } .drive .mascot-dock { display: none; } }
+@media (max-width: 720px) { .drive { grid-template-columns: 1fr; justify-items: center; } .drive-main { width: 100%; } .dlegend { grid-template-columns: 1fr; } }
 .mascot-dock { width: 150px; height: 150px; flex: none; }
 .stat .conf-lines { font-size: 12.5px; margin-top: 10px; gap: 4px; }
 .stat .conf-line { grid-template-columns: 66px 1fr auto; }

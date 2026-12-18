@@ -625,17 +625,33 @@
     const bin = o.bin || { linis_bytes: 0, batches: 0 };
     const drive = `Drive ${d.drive || 'C:'}`;
 
-    const figure = (cls, label, bytes) => h('div', { class: `drive-stat ${cls}` },
-      h('div', { class: 'lab' }, cls ? h('i', { 'aria-hidden': 'true' }) : null, label),
-      h('div', { class: 'big', text: size(bytes) }));
     const slot = h('div', { class: 'mascot-dock' });
-    const diskCard = h('div', { class: 'card drive' },
-      h('div', { class: 'drive-name' }, h('h2', { text: drive }), h('div', { class: 'muted', text: 'Local disk' })),
-      ring(pct, `${drive} is ${pct.toFixed(0)}% used: ${size(d.used)} of ${size(d.total)}`, pct > 95 ? 'full' : pct > 85 ? 'high' : ''),
-      h('div', { class: 'drive-figures' },
-        h('div', { class: 'drive-stats' },
-          figure('used', 'Used space', d.used), figure('free', 'Free space', d.free), figure('', 'Total capacity', d.total)),
-        h('button', { class: 'btn', type: 'button', onclick: () => go('storage') }, 'Explore storage', h('span', { 'aria-hidden': 'true', html: ICON.send }))),
+    const bd = Array.isArray(d.breakdown) ? d.breakdown : [];
+    const tone = pct > 95 ? 'full' : pct > 85 ? 'high' : '';
+    const pctOf = n => d.total ? (n / d.total) * 100 : 0;
+    const segs = bd.map((g, i) => ({ ...g, c: SHADES[i % SHADES.length] }));
+    const dbar = h('div', { class: 'dbar', role: 'img', 'aria-label': `${drive} usage by group` },
+      segs.length ? segs.map(g => h('span', { style: { width: `${pctOf(g.bytes)}%`, background: g.c }, title: `${g.label}: ${size(g.bytes)}` }))
+        : h('span', { class: 'plain', style: { width: `${pct}%` } }));
+    const legend = segs.length ? h('ul', { class: 'dlegend' }, segs.map(g => h('li', {},
+      h('button', { class: 'dleg-row', type: 'button', onclick: () => go('storage', g.path ? { path: g.path } : {}), 'aria-label': `${g.label}, ${size(g.bytes)}. Open in Storage` },
+        h('i', { style: { background: g.c }, 'aria-hidden': 'true' }),
+        h('span', { class: 'dleg-text' }, h('b', { text: g.label }), h('span', { class: 'sub', text: g.hint })),
+        h('span', { class: 'num', text: size(g.bytes) }),
+        h('span', { class: 'num muted', text: `${pctOf(g.bytes).toFixed(0)}%` }))))) : null;
+    const measuredAt = d.measured_at ? `Measured ${ago(d.measured_at)}` : '';
+    const diskCard = h('div', { class: `card drive ${tone}` },
+      ring(pct, `${drive} is ${pct.toFixed(0)}% used: ${size(d.used)} of ${size(d.total)}`, tone),
+      h('div', { class: 'drive-main' },
+        h('div', { class: 'drive-head' },
+          h('div', {}, h('h2', { text: drive }), h('span', { class: 'pill', text: 'Local disk' })),
+          h('div', { class: 'drive-free' }, h('b', { text: `${size(d.free)} free` }), ` of ${size(d.total)}`)),
+        dbar,
+        legend || h('div', { class: 'muted small', text: `${size(d.used)} used. Measure your folders to see what is using it.` }),
+        h('div', { class: 'drive-foot' },
+          h('button', { class: 'btn primary', type: 'button', onclick: () => go('storage', segs.length ? {} : { refresh: true }) },
+            segs.length ? 'Explore storage' : 'See what\'s using space', h('span', { 'aria-hidden': 'true', html: ICON.send })),
+          measuredAt ? h('span', { class: 'muted small', text: measuredAt }) : null)),
       slot);
 
     const confLine = (k, label) => h('div', { class: 'conf-line' },

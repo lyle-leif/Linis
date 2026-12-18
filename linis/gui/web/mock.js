@@ -680,12 +680,24 @@
     },
     async hidden_progress() { await wait(40); hiddenTick(); return { ...hrLast, result: hrLast.result ? { ...hrLast.result } : null }; },
     async overview() {
+      const diskInfo = () => {
+        const total = 476 * GB, used = total - freeBytes;
+        const g = [['files', 'Your files', 'Videos, downloads, documents and more', 142 * GB, H],
+          ['apps', 'Apps', 'Installed programs and their shared data', 96 * GB, 'C:\\Program Files'],
+          ['windows', 'Windows', 'System files. Leave them alone.', 38 * GB, 'C:\\Windows'],
+          ['appdata', 'App data & caches', 'Settings, caches and saved data of your apps', 61 * GB, H + '\\AppData'],
+          ['other', 'Other folders', 'Other folders in the drive\'s root', 9 * GB, null]]
+          .map(([key, label, hint, bytes, path]) => ({ key, label, hint, bytes, path }));
+        const rest = used - g.reduce((a, x) => a + x.bytes, 0);
+        if (rest > 0) g.push({ key: 'hidden', label: 'System & hidden', hint: 'Hibernation and page files, restore points', bytes: rest, path: null });
+        return { drive: 'C:', total, free: freeBytes, used, breakdown: g.sort((a, b) => b.bytes - a.bytes), measured_at: now() - 3600 * 5 };
+      };
       await wait(200);
       const by = { high: { count: 0, bytes: 0 }, medium: { count: 0, bytes: 0 }, low: { count: 0, bytes: 0 } };
       suggestions.forEach(s => { by[s.confidence].count++; by[s.confidence].bytes += s.size; });
       const t = suggestions.filter(s => s.marked && s.checked);
       return {
-        version: '0.7.0', disk: { drive: 'C:', total: 476 * GB, free: freeBytes, used: 476 * GB - freeBytes },
+        version: '0.7.0', disk: diskInfo(),
         last_scan: { when: now() - 86400 * 2 - 3000, files: 184233 },
         suggestions: by, ticked: { count: t.length, bytes: t.reduce((a, s) => a + s.size, 0) },
         bin: { linis_bytes: bin.reduce((a, b) => a + b.bytes, 0), batches: bin.length },

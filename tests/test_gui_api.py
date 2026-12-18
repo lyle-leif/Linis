@@ -152,3 +152,21 @@ def test_webview_folder_is_per_process_and_sweeps_ended_ones(ctx):
     app.profile_dir(ctx, running={222, os.getpid()})
     assert not (base / "111").exists()
     assert (base / "222").exists() and (base / "notes").exists()
+
+
+def test_disk_breakdown_groups_the_saved_report():
+    from linis.core.storage import Entry, Section, StorageReport
+    from linis.gui.api import disk_breakdown
+
+    secs = [Section("Whole drive", "C:\\", 90, [Entry("C:\\Windows", 30), Entry("C:\\Users", 40), Entry("C:\\Stuff", 5),
+                                              Entry("C:\\hiberfil.sys", 15)]),
+            Section("Your profile", "C:\\Users\\me", 40, []),
+            Section("AppData\\Local (app data and caches)", "C:\\Users\\me\\AppData\\Local", 12, []),
+            Section("AppData\\Roaming (app settings)", "C:\\Users\\me\\AppData\\Roaming", 3, []),
+            Section("Program Files", "C:\\Program Files", 8, []), Section("ProgramData", "C:\\ProgramData", 2, [])]
+    rep = StorageReport(1.0, False, 200, 100, secs)
+    got = {g["key"]: g["bytes"] for g in disk_breakdown(rep, 100)}
+    assert got == {"windows": 30, "other": 5, "apps": 10, "files": 25, "appdata": 15, "hidden": 15}
+    assert sum(got.values()) == 100
+    assert disk_breakdown(None, 100) == []
+    assert "hidden" not in {g["key"] for g in disk_breakdown(rep, 50)}   # never negative

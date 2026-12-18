@@ -28,6 +28,7 @@ Sizes are bytes (int). Times are unix seconds (float) or null.
  "top_folders": [{"path": "", "size": 0, "hint": ""}],
  "screens": {"analyzed": 0, "total": 0, "suggested": 0, "suggested_bytes": 0}}
 ```
+`disk.breakdown` (only when a storage report is saved) groups what fills the used space, biggest first: `[{"key", "label", "hint", "bytes", "path"|null}]` with keys `files`, `apps`, `windows`, `appdata`, `other` and `hidden` (`hidden` = used minus everything measured, never negative). `disk.measured_at` is the report time. It never measures anything.
 `screens` is cheap (no Ollama or OCR check) and falls back to zeros if anything goes wrong.
 `temp` is `temp_clean.summary`: `{"old_bytes", "total_bytes", "days", "when", "from": "plan"|"storage"|null}`
 (cheap, never fails; `from: null` means "scan to see"). `caches` is `{"total", "tools", "when"}` only when
