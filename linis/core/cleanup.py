@@ -376,10 +376,14 @@ class CleanResult:
         return sum(i.size for i in self.recycled)
 
 
-def execute_clean(ctx: Context, conn: sqlite3.Connection, plan: CleanPlan, progress=None) -> CleanResult:
+def execute_clean(ctx: Context, conn: sqlite3.Connection, plan: CleanPlan, progress=None,
+                  label: str | None = None) -> CleanResult:
     started = time.time()
+    # A label puts the batch on the Recycle Bin page (kept_in_bin lists labelled batches only).
+    n = len(plan.items)
+    label = label or f"Clean: {n} file{'' if n == 1 else 's'}"
     batch_id = conn.execute(
-        "INSERT INTO batches(started_at, status) VALUES (?, 'running')", (started,)
+        "INSERT INTO batches(started_at, status, label) VALUES (?, 'running', ?)", (started, label)
     ).lastrowid
     conn.commit()
     res = CleanResult(batch_id)

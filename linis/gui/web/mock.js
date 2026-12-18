@@ -754,7 +754,7 @@
         if (k >= 0) suggestions.splice(k, 1);
       });
       const id = nextBatch++;
-      bin.push({ id, label: `Clean: ${pick.length} files`, started_at: now(), items: pick.length, bytes });
+      bin.push({ id, label: `Screenshots: ${pick.length} file${pick.length === 1 ? "" : "s"}`, started_at: now(), items: pick.length, bytes });
       return { batch_id: id, recycled: pick.length, bytes, skipped: [], error: null };
     },
     async screens_forget(confirm) {
@@ -1008,6 +1008,8 @@
         return { ...base, text: `I can clear that with the tool's own command. I'll show you the exact command first.`,
           pending_action: { kind: 'cache_clear', app: null, target: null, summary: `Clear ${o.tools[0]}${o.models ? ' (' + o.models.join(', ') + ')' : ''}`, options: o } };
       }
+      if (/^undo\b/.test(t)) return { ...base, text: 'I can put back the files from your last clean. They come out of the Recycle Bin to where they were.', pending_action: { kind: 'undo', app: null, target: null, summary: 'Undo the last clean' } };
+      if (/^scan\b/.test(t)) return { ...base, text: 'A scan reads your folders again to find what can go. It only reads.', pending_action: { kind: 'scan', app: null, target: null, summary: 'Scan your folders' } };
       if (t.includes('clean')) return { ...base, text: 'I found **6.3 GB** Linis can prove is safe:\n- an old Windows ISO (6.2 GB)\n- a duplicate Zoom installer\n\nI can tick the proven ones for you.', pending_action: { kind: 'quick', app: null, target: null, summary: 'Tick 2 proven files (6.3 GB)' } };
       if (t.includes('video')) return { ...base, text: 'That file looks risky to tick.', overrides: [{ id: 5, name: 'video-render-old.mp4', evidence: ['Linis\'s proof is weak (low confidence)', 'personal file (video) — Linis never picks these on its own'] }] };
       return { ...base, text: 'Most of your space is in **Videos** (61 GB) and **Steam** games (40 GB).\nEscaping test: <img src=x onerror=alert(1)> stays as text.',

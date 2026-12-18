@@ -1168,10 +1168,10 @@
     let changed = false;
     let forced = false;          // the Force remove path (never the first choice)
     let devTyped = '';           // programming tools: the exact name the user typed
-    const out = { gone: false, moved: 0 };
+    const out = { gone: false, moved: 0, notStarted: false };
     m.onClose = () => {
       if (changed) afterChange();
-      if (auto && auto.onEnd) auto.onEnd({ changed, gone: out.gone, moved: out.moved, cache: !forced && mode === 'cache', forced });
+      if (auto && auto.onEnd) auto.onEnd({ changed, gone: out.gone, moved: out.moved, notStarted: out.notStarted, cache: !forced && mode === 'cache', forced });
     };
     m.set(spinnerLine('Loading…'));
     m.buttons([{ label: 'Cancel', onClick: () => m.close() }]);
@@ -1268,6 +1268,7 @@
       m.setBusy(false);
       changed = true;
       if (!r) {
+        out.notStarted = true;
         stopped('The uninstaller didn\'t run.', 'Nothing was deleted.');
         return;
       }
@@ -1284,6 +1285,7 @@
         return;
       }
       if (!r.started) {
+        out.notStarted = true;
         stopped(r.message || 'The uninstaller didn\'t start.', 'Nothing was deleted.', { force: true });
         return;
       }
@@ -3342,6 +3344,7 @@
     if (o.cache) return o.moved ? `Done: cleared **${name}**'s cache. ${size(o.moved)} is in the Recycle Bin if you need it back.`
       : `**${name}**'s cache wasn't cleared. Nothing was changed.`;
     if (o.gone) return `Done: **${name}** was removed.` + (o.moved ? ` ${size(o.moved)} of leftovers are in the Recycle Bin, where you can restore them.` : '');
+    if (o.notStarted) return `**${name}**'s uninstaller couldn't start, so it's still installed. Say "force remove ${name}" to remove it without its uninstaller.`;
     if (o.changed) return `**${name}** is still installed: its uninstaller didn't finish. Say "force remove ${name}" to try the other way.`;
     return `**${name}** wasn't removed. Nothing was changed.`;
   }
@@ -3540,9 +3543,18 @@
     function dock(slot) {
       if (!el) return;
       el.classList.toggle('docked', !!slot);
-      if (slot) { el.style.left = el.style.top = el.style.bottom = ''; slot.appendChild(el); return; }
+      if (slot) { el.style.left = el.style.top = el.style.bottom = ''; slot.appendChild(el); face(); return; }
       if (el.parentElement !== document.body) document.body.insertBefore(el, $('#drawer-backdrop'));
       place();
+      face();
+    }
+
+    /** Walis looks toward the page: mirrored when he sits in the right half of the window. */
+    function face() {
+      if (!el) return;
+      const b = el.getBoundingClientRect();
+      if (!b.width) return;
+      el.classList.toggle('face-left', b.left + b.width / 2 > innerWidth / 2);
     }
 
     function place() {
@@ -3551,6 +3563,7 @@
       el.style.left = `${MARGIN + clamp01(pos.x) * r.w}px`;
       el.style.top = `${MARGIN + clamp01(pos.y) * r.h}px`;
       el.style.bottom = 'auto';
+      face();
     }
 
     function setPx(left, top) {
@@ -3671,7 +3684,7 @@
         save();
       });
 
-      addEventListener('resize', place);
+      addEventListener('resize', () => { place(); face(); });
       callRaw('ui_prefs').then(p => {
         const m = p && !p.error && p.mascot;
         if (m && Number.isFinite(m.x) && Number.isFinite(m.y)) { pos = { x: clamp01(m.x), y: clamp01(m.y) }; place(); }

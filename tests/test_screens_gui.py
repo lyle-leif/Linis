@@ -252,6 +252,8 @@ def test_delete_selected_moves_only_those_and_undo_restores(api, shots):
     assert not (shots / "Screenshot meme.png").exists() and not (shots / "Screenshot quiz.png").exists()
     assert (shots / "Screenshot article a.png").exists()       # a tick elsewhere is not cleaned
     assert {i["name"] for i in api.screens_list()["items"]} == set(SHOTS) - {"Screenshot meme.png", "Screenshot quiz.png"}
+    listed = {b["id"]: b["label"] for b in api.bin_list()["batches"]}   # shown on the Recycle Bin page
+    assert listed.get(r["batch_id"]) == "Screenshots: 2 files"
     u = api.undo(r["batch_id"])
     assert len(u["restored"]) == 2 and not u["failed"]
     assert (shots / "Screenshot meme.png").exists() and (shots / "Screenshot quiz.png").exists()

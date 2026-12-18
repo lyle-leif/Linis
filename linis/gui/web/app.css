@@ -954,7 +954,8 @@ select:disabled { opacity: .5; cursor: not-allowed; }
 .hid-row.inuse .cache-main > *:not(.hid-inuse) { opacity: .55; }
 .hid-row.busy { background: var(--raised); border-radius: 8px; }
 .hid-size { display: grid; justify-items: end; gap: 2px; text-align: right; }
-.hid-acts { display: grid; gap: 8px; justify-items: end; }
+.hid-acts { display: grid; gap: 8px; justify-items: end; min-width: 0; }
+.hid-acts .btn { max-width: 100%; white-space: normal; text-align: center; }   /* long labels wrap in narrow windows */
 .hid-act { display: grid; gap: 3px; justify-items: end; text-align: right; }
 .hid-why { color: #ffd58a; max-width: 230px; }
 .hid-inuse { color: var(--muted); font-style: italic; }
@@ -990,7 +991,8 @@ select:disabled { opacity: .5; cursor: not-allowed; }
 .mascot.docked { position: static; z-index: auto; width: 100%; height: 100%; cursor: pointer; }
 .mascot.dragging { cursor: grabbing; animation: none; transform: scale(1.08); }
 .mascot:focus-visible { outline: 2px solid var(--focus); outline-offset: 4px; }
-.mascot img, .mascot svg { width: 100%; height: 100%; display: block; pointer-events: none; transform: scaleX(-1); }  /* faces the page */
+.mascot img, .mascot svg { width: 100%; height: 100%; display: block; pointer-events: none; }
+.mascot.face-left img, .mascot.face-left svg { transform: scaleX(-1); }   /* on the right: look toward the page */
 .mascot img[hidden] { display: none; }
 .mascot.has-art .mascot-placeholder { display: none; }
 @keyframes mascot-bob { 0%, 100% { translate: 0 0; } 50% { translate: 0 -4px; } }

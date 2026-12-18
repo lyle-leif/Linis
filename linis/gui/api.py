@@ -995,7 +995,9 @@ class Api:
             plan = cleanup.plan_clean(self._ctx, self.conn, only=self._screen_ids(ids))
             if not plan.items:
                 raise GuiError("None of those can be moved right now. Nothing was moved.")
-            res = cleanup.execute_clean(self._ctx, self.conn, plan)
+            n = len(plan.items)
+            res = cleanup.execute_clean(self._ctx, self.conn, plan,
+                                        label=f"Screenshots: {n} file{'' if n == 1 else 's'}")
             return {"batch_id": res.batch_id, "recycled": len(res.recycled), "bytes": res.total,
                     "skipped": [{"path": i.path, "reason": i.reason} for i in res.skipped], "error": res.error}
         return self._run(go)

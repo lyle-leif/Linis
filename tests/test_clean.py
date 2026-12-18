@@ -60,6 +60,17 @@ def test_clean_then_undo_restores_identical_bytes(ctx, scanned, sandbox):
     assert {e["action"] for e in audit.read(ctx)} >= {"clean_start", "recycle", "clean_done", "restore"}
 
 
+def test_clean_batch_is_listed_on_the_recycle_bin_page(ctx, scanned, sandbox):
+    """A clean is labelled, so the Recycle Bin page (kept_in_bin) shows it and can delete it for good."""
+    cleanup.quick(ctx, scanned)
+    plan = cleanup.plan_clean(ctx, scanned)
+    res = cleanup.execute_clean(ctx, scanned, plan)
+    kept = cleanup.kept_in_bin(scanned)
+    assert [(b["id"], b["label"], b["items"]) for b in kept] == [(res.batch_id, "Clean: 4 files", 4)]
+    cleanup.undo(ctx, scanned)                      # undone batches leave the list
+    assert cleanup.kept_in_bin(scanned) == []
+
+
 def test_dry_run_plan_changes_nothing(ctx, scanned, sandbox):
     cleanup.quick(ctx, scanned)
     before = {p: p.stat().st_mtime_ns for p in (sandbox / "Downloads").iterdir() if p.is_file()}
