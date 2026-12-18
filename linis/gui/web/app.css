@@ -725,6 +725,12 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); width
   display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
 }
 .msg .action-card .what { flex: 1; min-width: 180px; font-size: 13px; }
+.msg .action-card.ask { flex-direction: column; align-items: stretch; gap: 10px; padding: 12px 14px; }
+.msg .action-card.ask .what { font-size: 13.5px; line-height: 1.5; }
+.msg .action-card .ask-extra:empty { display: none; }
+.msg .action-card .ask-btns { display: flex; gap: 8px; flex-wrap: wrap; }
+.msg .action-card .ask-said { font-size: 12px; color: var(--muted); }
+.msg .action-card.answered .ask-btns { opacity: .55; }
 .thinking { display: flex; align-items: center; gap: 10px; color: var(--muted); align-self: flex-start; padding: 6px 4px; }
 .dots span {
   display: inline-block; width: 6px; height: 6px; margin-right: 3px; border-radius: 50%; background: var(--muted);
@@ -984,7 +990,7 @@ select:disabled { opacity: .5; cursor: not-allowed; }
 .mascot.docked { position: static; z-index: auto; width: 100%; height: 100%; cursor: pointer; }
 .mascot.dragging { cursor: grabbing; animation: none; transform: scale(1.08); }
 .mascot:focus-visible { outline: 2px solid var(--focus); outline-offset: 4px; }
-.mascot img, .mascot svg { width: 100%; height: 100%; display: block; pointer-events: none; }
+.mascot img, .mascot svg { width: 100%; height: 100%; display: block; pointer-events: none; transform: scaleX(-1); }  /* faces the page */
 .mascot img[hidden] { display: none; }
 .mascot.has-art .mascot-placeholder { display: none; }
 @keyframes mascot-bob { 0%, 100% { translate: 0 0; } 50% { translate: 0 -4px; } }

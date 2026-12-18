@@ -975,7 +975,22 @@
         return { ...base, text: `Force remove **${nm}** skips its own uninstaller. I'll show you exactly what goes to the Recycle Bin first.`, pending_action: { kind: 'force_remove', app: nm, target: null, summary: `Force removing ${nm}…`, needs_typed_name: nm.startsWith('Python') } };
       }
       if (t.includes('python')) return { ...base, text: '**Python 3.14.3 (64-bit)** is a programming tool. Your code projects may use it. I\'ll ask you to type its exact name first.', pending_action: { kind: 'remove_app', app: 'Python 3.14.3 (64-bit)', target: null, summary: 'Removing Python 3.14.3 (64-bit)…', needs_typed_name: true } };
-      if (t.includes('remove') || t.includes('delete capcut')) return { ...base, text: 'OK — I\'ll open the removal steps for **CapCut**.', pending_action: { kind: 'remove_app', app: 'CapCut', target: null, summary: 'Removing CapCut…' } };
+      // "delete / remove / uninstall <app>" and "clear <app> cache": any app in the fake list (like actions.route).
+      const appHit = apps.find(a => installed.has(a.name) && (t.includes(a.name.toLowerCase())
+        || a.name.toLowerCase().split(/[^a-z0-9]+/).some(w => w.length >= 4 && new RegExp('\\b' + w + '\\b').test(t))));
+      const wantsRemove = /\b(delete|remove|uninstall|get rid of|burahin|tanggalin)\b/.test(t);
+      const wantsCache = /\b(clear|clean)\b/.test(t) && t.includes('cache');
+      if (appHit && (wantsRemove || wantsCache)) {
+        const a = appHit;
+        if (a.protected && a.protected.includes('no uninstaller')) {
+          return { ...base, text: `I can't uninstall **${a.name}** the normal way because it has no official uninstaller registered. What I can do instead: say "force remove ${a.name}" and I'll show you what moves to the Recycle Bin first.` };
+        }
+        if (a.protected) {
+          return { ...base, text: `I can't remove **${a.name}**: ${a.protected}. What I can do instead: open Settings > Apps, where Windows manages it.` };
+        }
+        if (wantsCache) return { ...base, text: `**${a.name}** keeps cache and data Linis can clear without uninstalling it.`, pending_action: { kind: 'clear_cache', app: a.name, target: null, summary: `Clearing ${a.name}'s cache…` } };
+        return { ...base, text: `**${a.name}** can be removed with its own uninstaller.${a.hint ? ' Note: ' + a.hint + '.' : ''}`, pending_action: { kind: 'remove_app', app: a.name, target: null, summary: `Removing ${a.name}…` } };
+      }
       if (t.includes('temp')) {
         const days = /3 days?/.test(t) ? 3 : /30 days?/.test(t) ? 30 : /not in use/.test(t) ? 0 : 7;
         const destination = /recycle/.test(t) ? 'recycle' : 'permanent';

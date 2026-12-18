@@ -135,13 +135,19 @@ own thread with its own SQLite connection. Progress is kept in a lock-protected 
 ## Chat
 `chat_start(text)` → `{started}` then `chat_progress()` → `{running, partial, reply}` (poll; `reply` is the `chat` shape) show the answer as it's written; `chat_warm()` loads the model early. `chat(text)` returns `{"text", "tables": [{"title", "columns", "rows"}], "pending_action": {"kind", "app", "target", "summary", "needs_typed_name", "options"} | null, "overrides": [{"id", "name", "evidence"}], "model"}`
 
-The UI acts on `pending_action`, and every action asks first:
-- `remove_app` opens the Apps removal wizard for `app`.
-- `remove_app` with `needs_typed_name` (a programming tool) opens the same wizard; it asks for the exact name before the uninstaller starts.
-- `clear_cache` opens the wizard in cache mode.
+The UI shows `pending_action` as a question under the reply, with Yes / No buttons. Nothing runs until Yes;
+No answers "OK, nothing was changed." The question is answered once. After Yes:
+- `remove_app`: the card first reads `app_plan` and asks "Uninstall <app> (size)?". If the app holds the user's
+  work, the card also offers "Uninstall, keep my work". Yes opens the removal wizard past its Choose step and
+  starts `app_uninstall` straight away; the leftovers (`leftovers` → `move_leftovers`) are still shown once.
+  When the wizard closes, the chat says what happened (removed, still installed, or nothing changed).
+- `remove_app` for a programming tool (`dev_tool`): the card asks for the exact name and Yes stays disabled
+  until it matches; that typed name goes to `app_uninstall`.
+- Apps `app_plan` says can't be removed: the card gives the reason, with no Yes.
+- `clear_cache`: the card asks "Clear <app>'s cache (size)?". Yes opens the wizard at the leftovers step in cache mode.
 - `force_remove` ("force remove CapCut") opens the wizard at the Force remove step (`force_plan` first, then `force_remove` after the user's click and typed words).
-- `open` confirms, then calls `open_target`.
-- `scan`, `quick`, `clean` and `undo` call the methods above after a confirm dialog. `clean` shows `clean_preview` first.
+- `open`, `scan`, `quick`, `screens_analyze`: the chat's Yes is the confirmation (no second dialog).
+- `clean` and `undo` call the methods above. `clean` shows `clean_preview` first.
 - `empty_leftovers` opens the Recycle Bin page filtered to `app`.
 - `temp_clean` (`options: {"days", "destination"}`) opens the Clean page's temp card, sets the pickers, starts
   `temp_scan_start`, and when the scan ends opens the confirm with every item selected. Nothing is deleted

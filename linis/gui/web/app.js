@@ -1162,12 +1162,17 @@
    * Step by step; never skips a step.
    *   1 Choose → 2 Uninstall (not for cache) → 3 Leftovers preview → 4 Recycle Bin → 5 Done
    */
-  async function openRemovalWizard(name, preMode) {
+  /** auto (from the Assistant, after the user said yes in the chat): {mode, typed, onEnd(outcome)}. */
+  async function openRemovalWizard(name, preMode, auto = null) {
     const m = openModal({ title: preMode === 'force' ? `Force remove ${name}` : `Remove ${name}`, wide: true });
     let changed = false;
     let forced = false;          // the Force remove path (never the first choice)
     let devTyped = '';           // programming tools: the exact name the user typed
-    m.onClose = () => { if (changed) afterChange(); };
+    const out = { gone: false, moved: 0 };
+    m.onClose = () => {
+      if (changed) afterChange();
+      if (auto && auto.onEnd) auto.onEnd({ changed, gone: out.gone, moved: out.moved, cache: !forced && mode === 'cache', forced });
+    };
     m.set(spinnerLine('Loading…'));
     m.buttons([{ label: 'Cancel', onClick: () => m.close() }]);
     m.setBusy(true);
@@ -1267,6 +1272,8 @@
         return;
       }
       if (r.gone) {
+        out.gone = true;
+        if (auto) { step3(); return; }   // the user already said yes in the chat
         at(1);
         m.set(h('div', { class: 'note green' }, h('strong', { text: `${app} is uninstalled. ` }), r.message || ''),
           h('p', { style: { marginTop: '12px' }, text: 'Next, Linis shows you what it left behind before anything is moved.' }));
@@ -1299,7 +1306,7 @@
             m.setBusy(false);
             if (!r) { stillInstalled(message); return; }
             if (r.installed) stopped(`${app} is still installed, so Linis stopped here.`, 'Nothing else was deleted.', { force: true });
-            else step3();
+            else { out.gone = true; step3(); }
           },
         },
       ].filter(Boolean));
@@ -1409,6 +1416,7 @@
         return;
       }
       changed = true;
+      out.gone = true;
       step4(res);
     }
 
@@ -1505,6 +1513,7 @@
       at(3);
       const moved = res.moved || [], perm = res.permanent || [], skipped = res.skipped || [];
       const movedBytes = res.moved_bytes ?? sum(moved);
+      out.moved = movedBytes;
       const parts = [
         moved.length ? [h('div', { class: 'sub-h ok', text: `Moved to the Recycle Bin — ${plural(moved.length, 'item')}, ${size(movedBytes)}` }), h('div', { class: 'scroll' }, pathList(moved))] : null,
         perm.length ? [h('div', { class: 'sub-h bad', text: `Deleted permanently — ${plural(perm.length, 'item')}, ${size(sum(perm))}` }), h('div', { class: 'scroll' }, pathList(perm, { cls: 'red' }))] : null,
@@ -1562,7 +1571,20 @@
       ].filter(Boolean));
     }
 
+    /** From the chat: the question was answered there, so skip step 1 (and the Start button). */
+    function startAuto() {
+      const want = auto.mode;
+      const ok = want === 'cache' ? cacheOk : want === 'keep_work' ? (removable && hasWork) : removable;
+      if (!ok) { step1(); return; }
+      mode = want;
+      if (mode === 'cache') { step3(); return; }
+      devTyped = auto.typed || '';
+      if (plan.dev_tool && devTyped !== app) { step2(); return; }   // typed name missing or wrong: ask here
+      startUninstall();
+    }
+
     if (preMode === 'force') forceStep();
+    else if (auto && auto.mode) startAuto();
     else step1();
   }
 
@@ -3295,7 +3317,7 @@
     scrollChat();
     $('#chat-input').focus();
     if ((r.overrides || []).length) await handleOverrides(r.overrides);
-    if (pa) { mascot.flash('point', 6000); handlePending(pa); }
+    if (pa) mascot.flash('point', 6000);   // the card asks; nothing runs until Yes
     else refreshBadges();
   }
 
@@ -3306,14 +3328,101 @@
     temp_clean: 'Review old temp files…', cache_clear: 'Review cache clear…', system_action: 'Review this change…',
   };
 
+  /** Walis says something in the chat (after an answered question). */
+  function chatSay(md) {
+    const log = $('#chat-log');
+    if (!log) { toast(md.replace(/\*\*/g, ''), 'info', 7000); return; }
+    const msg = h('div', { class: 'msg bot' });
+    msg.innerHTML = renderMarkdown(md);
+    log.appendChild(msg);
+    scrollChat();
+  }
+
+  function removalLine(name, o) {
+    if (o.cache) return o.moved ? `Done: cleared **${name}**'s cache. ${size(o.moved)} is in the Recycle Bin if you need it back.`
+      : `**${name}**'s cache wasn't cleared. Nothing was changed.`;
+    if (o.gone) return `Done: **${name}** was removed.` + (o.moved ? ` ${size(o.moved)} of leftovers are in the Recycle Bin, where you can restore them.` : '');
+    if (o.changed) return `**${name}** is still installed: its uninstaller didn't finish. Say "force remove ${name}" to try the other way.`;
+    return `**${name}** wasn't removed. Nothing was changed.`;
+  }
+
+  /** The card under a reply is a question: Yes runs it, No changes nothing (API.md → Chat). */
   function actionCard(pa) {
-    return h('div', { class: 'action-card' },
-      h('div', { class: 'what', text: pa.summary || ACTION_LABEL[pa.kind] || pa.kind }),
-      h('button', { class: 'btn small primary', type: 'button', onclick: () => handlePending(pa) }, ACTION_LABEL[pa.kind] || 'Continue…'));
+    const q = h('div', { class: 'what' });
+    const extra = h('div', { class: 'ask-extra' });
+    const btns = h('div', { class: 'ask-btns' });
+    const card = h('div', { class: 'action-card ask' }, q, extra, btns);
+    let answered = false;
+    const setQ = md => { q.innerHTML = renderMarkdown(md); };
+    const answer = (label, fn) => async () => {
+      if (answered) return;
+      answered = true;
+      card.querySelectorAll('button, input').forEach(b => { b.disabled = true; });
+      card.classList.add('answered');
+      card.appendChild(h('div', { class: 'ask-said', text: `You chose: ${label}` }));
+      await fn();
+    };
+    const btn = (label, kind, fn, disabled = false) =>
+      h('button', { class: `btn small ${kind || ''}`.trim(), type: 'button', disabled, onclick: answer(label, fn) }, label);
+    const no = () => btn('No', '', async () => chatSay('OK, nothing was changed.'));
+    const flow = (name, preMode, mode, typed) => openRemovalWizard(name, preMode, { mode, typed, onEnd: o => chatSay(removalLine(name, o)) });
+
+    if (['remove_app', 'clear_cache', 'force_remove'].includes(pa.kind) && pa.app) {
+      setQ(`Checking **${pa.app}**…`);
+      callRaw('app_plan', pa.app).then(plan => {
+        if (!plan || plan.error) {      // couldn't look first: fall back to the full wizard
+          setQ(pa.summary || `Remove **${pa.app}**?`);
+          btns.append(btn('Yes', 'primary', async () => openRemovalWizard(pa.app, pa.kind === 'clear_cache' ? 'cache' : pa.kind === 'force_remove' ? 'force' : undefined)), no());
+          return;
+        }
+        const name = plan.name || pa.app;
+        const blocked = plan.hard_block || plan.protected || plan.hint || 'Linis can\'t uninstall this app.';
+        if (pa.kind === 'force_remove') {
+          setQ(`Force remove **${name}**? It skips ${name}'s own uninstaller. You'll see exactly what moves to the Recycle Bin before anything moves.`);
+          btns.append(btn('Yes, show me', 'primary', async () => flow(name, 'force')), no());
+          return;
+        }
+        if (pa.kind === 'clear_cache') {
+          if (!(plan.cache_total > 0 && !plan.dev_tool && !plan.hard_block)) {
+            setQ(plan.cache_total > 0 ? `I can't clear **${name}**'s cache: ${blocked}` : `**${name}** has no cache to clear right now.`);
+            btns.append(btn('OK', '', async () => {}));
+            return;
+          }
+          setQ(`Clear **${name}**'s cache (${size(plan.cache_total)})? It goes to the Recycle Bin, and the app rebuilds it as needed.`);
+          btns.append(btn('Yes, clear it', 'primary', async () => flow(name, 'cache', 'cache')), no());
+          return;
+        }
+        if (!canRemove(plan)) {
+          setQ(`I can't uninstall **${name}**: ${blocked}`);
+          btns.append(btn('OK', '', async () => {}));
+          return;
+        }
+        const work = sum(plan.work), hasWork = (plan.work || []).length > 0;
+        setQ(`Uninstall **${name}** (${size(plan.total)})? Its own uninstaller runs; what it leaves behind goes to the Recycle Bin, where you can restore it.`
+          + (hasWork ? `\n\nCareful: ${size(work)} of it is your own work.` : '')
+          + (plan.dev_tool ? `\n\nIt's a programming tool: your code projects may use it.` : ''));
+        const yes = [];
+        let tn = null;
+        if (plan.dev_tool) {
+          tn = typedName(name, ok => { yes.forEach(b => { if (!answered) b.disabled = !ok; }); });
+          extra.appendChild(tn.wrap);
+        }
+        const typed = () => (tn ? tn.value() : '');
+        yes.push(btn(hasWork ? 'Yes, remove everything' : 'Yes, uninstall', hasWork || plan.dev_tool ? 'danger' : 'primary',
+          async () => flow(name, undefined, 'all', typed()), !!tn));
+        if (hasWork) yes.push(btn('Uninstall, keep my work', 'primary', async () => flow(name, undefined, 'keep_work', typed()), !!tn));
+        btns.append(...yes, no());
+      });
+      return card;
+    }
+
+    setQ(`${pa.summary || ACTION_LABEL[pa.kind] || pa.kind}. Go ahead?`);
+    btns.append(btn('Yes', 'primary', async () => handlePending(pa, true)), no());
+    return card;
   }
 
   /** pending_action: every action asks first (API.md → Chat). */
-  async function handlePending(pa) {
+  async function handlePending(pa, asked = false) {
     switch (pa.kind) {
       case 'remove_app':
         if (pa.app) openRemovalWizard(pa.app);
@@ -3326,17 +3435,17 @@
         break;
       case 'open': {
         if (!pa.target) break;
-        const ok = await confirmDialog({ title: 'Open this?', message: pa.summary || 'Linis will open:', detail: pa.target, ok: 'Open' });
+        const ok = asked || await confirmDialog({ title: 'Open this?', message: pa.summary || 'Linis will open:', detail: pa.target, ok: 'Open' });
         if (ok) await call('open_target', pa.target);
         break;
       }
       case 'scan': {
-        const ok = await confirmDialog({ title: 'Scan now?', message: (pa.summary ? pa.summary + ' ' : '') + 'Scanning only reads your folders. It can take a few minutes.', ok: 'Scan' });
+        const ok = asked || await confirmDialog({ title: 'Scan now?', message: (pa.summary ? pa.summary + ' ' : '') + 'Scanning only reads your folders. It can take a few minutes.', ok: 'Scan' });
         if (ok) runScan();
         break;
       }
       case 'quick': {
-        const ok = await confirmDialog({ title: 'Tick the proven files?', message: (pa.summary ? pa.summary + ' ' : '') + 'This only ticks them; nothing is moved until you press Clean.', ok: 'Tick them' });
+        const ok = asked || await confirmDialog({ title: 'Tick the proven files?', message: (pa.summary ? pa.summary + ' ' : '') + 'This only ticks them; nothing is moved until you press Clean.', ok: 'Tick them' });
         if (ok) await doQuick();
         break;
       }
@@ -3350,7 +3459,7 @@
         go('bin', { filter: pa.app || null });
         break;
       case 'screens_analyze': {
-        const ok = await confirmDialog({ title: 'Analyze your screenshots?', message: (pa.summary ? pa.summary + ' ' : '') + 'Linis only reads them, on this laptop. It can take a few minutes.', ok: 'Analyze' });
+        const ok = asked || await confirmDialog({ title: 'Analyze your screenshots?', message: (pa.summary ? pa.summary + ' ' : '') + 'Linis only reads them, on this laptop. It can take a few minutes.', ok: 'Analyze' });
         if (ok) { go('screens'); startScreens(false); }
         break;
       }
