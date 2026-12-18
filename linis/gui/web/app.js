@@ -684,7 +684,7 @@
     const shotsBar = !s ? null : bar('shot', 'Screenshots',
       s.total ? [h('b', { text: `${Number(s.analyzed || 0).toLocaleString()} analyzed` }), ' · ',
         h('b', { text: `${Number(s.suggested || 0).toLocaleString()} suggested` }), ` (${size(s.suggested_bytes || 0)})`]
-        : 'No screenshots found yet. A scan finds them.',
+        : 'No screenshots in Pictures\\Screenshots yet. New ones show up by themselves.',
       h('button', { class: 'btn', type: 'button', onclick: () => go('screens') }, 'Open Screenshots'));
 
     const appsList = h('ul', { class: 'list' }, (o.top_apps || []).map(a => h('li', {},
@@ -764,13 +764,13 @@
       if (!r) { input.checked = !input.checked; return; }
       input.checked = !!r.enabled;
       input.setAttribute('aria-checked', String(!!r.enabled));
-      toast(r.enabled ? 'Linis will start with Windows and watch Downloads in the tray. It only tells you what can go.' : 'Linis won\'t start with Windows any more.', 'ok', 6500);
+      toast(r.enabled ? 'Linis will start with Windows and watch Downloads and Screenshots in the tray. It only tells you what can go.' : 'Linis won\'t start with Windows any more.', 'ok', 6500);
     };
     return h('div', { class: 'card' },
       h('div', { class: 'card-title', text: 'Settings' }),
       h('label', { class: 'switch-row', for: 'startup-switch' },
         h('span', {}, h('b', { text: 'Start with Windows' }),
-          h('span', { class: 'sub', style: { display: 'block' }, text: 'A tray icon watches Downloads and tells you when something can go. It never deletes or ticks anything.' })),
+          h('span', { class: 'sub', style: { display: 'block' }, text: 'A tray icon watches Downloads and Screenshots and tells you when something can go. It never deletes or ticks anything.' })),
         h('span', { class: 'switch' }, input, h('span', { class: 'knob', 'aria-hidden': 'true' }))),
       st && st.note ? h('div', { class: 'scan-state', text: st.note }) : null);
   }
@@ -2732,7 +2732,8 @@
   async function loadScreens(params = {}) {
     const root = $('#page-screens');
     const S = state.screens;
-    if (!S.status) clear(root, screensHead(), spinnerLine('Loading your screenshots…'));
+    if (!S.status) clear(root, screensHead(), spinnerLine('Looking for new screenshots…'));
+    await autoScreens();                                   // new ones show up without a scan
     const st = await call('screens_status');
     if (!st) {
       if (!S.status) clear(root, screensHead(), h('div', { class: 'empty', text: 'Couldn\'t load the screenshots.' }),
@@ -2786,6 +2787,7 @@
           h('button', { class: 'btn', type: 'button', 'data-screens-btn': '', onclick: () => startScreens(true),
             title: 'Read the text only, without the vision model (faster)' }, 'Text only'),
           h('button', { class: 'btn ghost', type: 'button', 'data-screens-btn': 'forget', disabled: !st.analyzed, onclick: forgetScreens }, 'Forget analysis…'))),
+      autoSwitch(st),
       h('div', { class: 'shots-progress', 'data-screens-progress': '', 'aria-live': 'polite' }));
 
     // ---- filters
@@ -2827,6 +2829,27 @@
     if (params.focusSearch) { search.focus(); search.setSelectionRange(search.value.length, search.value.length); }
   }
 
+  /** "Analyze new screenshots automatically": on unless turned off; the tray icon follows it too. */
+  function autoSwitch(st) {
+    const on = st.auto !== false;
+    const input = h('input', { type: 'checkbox', id: 'shots-auto', role: 'switch', checked: on, 'aria-checked': String(on) });
+    input.onchange = async () => {
+      input.disabled = true;
+      const r = await call('ui_prefs_set', { screens_auto: input.checked });
+      input.disabled = false;
+      if (!r) { input.checked = !input.checked; return; }
+      input.setAttribute('aria-checked', String(input.checked));
+      state.screens.status.auto = input.checked;
+      if (input.checked) { state.screens.autoAt = 0; autoScreens(); }
+      toast(input.checked ? 'New screenshots will be found and analyzed by themselves. Nothing is deleted or ticked.'
+        : 'New screenshots still show up, but wait for "Analyze new screenshots".', 'ok', 6000);
+    };
+    return h('label', { class: 'switch-row shots-auto', for: 'shots-auto' },
+      h('span', {}, h('b', { text: 'Analyze new screenshots automatically' }),
+        h('span', { class: 'sub', style: { display: 'block' }, text: 'Linis checks Pictures\\Screenshots when it opens (and from the tray icon, if it starts with Windows). It only reads and suggests.' })),
+      h('span', { class: 'switch' }, input, h('span', { class: 'knob', 'aria-hidden': 'true' })));
+  }
+
   /** Re-fetch only the list (chips / search) and keep the rest of the page. */
   async function refreshShotList() {
     const S = state.screens;
@@ -2850,7 +2873,8 @@
       let msg;
       if (S.q) msg = `No screenshot matches “${S.q}”.`;
       else if (S.tag) msg = 'Nothing here.';
-      else if (!st.total) msg = 'No screenshots found yet. Run a scan so Linis knows where they are (Pictures\\Screenshots).';
+      else if (!st.total) msg = 'No screenshots in Pictures\\Screenshots yet. New ones show up here by themselves.';
+      else if (st.running || (S.progress && S.progress.running)) msg = `Reading ${plural(st.total, 'screenshot')}… They show up here as they're done.`;
       else msg = `${plural(st.total, 'screenshot')} waiting. Press “Analyze new screenshots” to read them. Nothing is changed.`;
       clear(grid, h('div', { class: 'empty shots-empty', text: msg }));
     } else {
@@ -3068,6 +3092,21 @@
         },
       },
     ]);
+  }
+
+  /** Find new screenshots in the Screenshots folder (no full scan) and, unless the switch is off,
+   *  analyze them in the background. At most every 20 s, so page reloads don't repeat it. */
+  async function autoScreens() {
+    const S = state.screens;
+    if (S.autoAt && Date.now() - S.autoAt < 20000) return null;
+    S.autoAt = Date.now();
+    const r = await callRaw('screens_auto');
+    if (!r || r.error) return null;
+    if (r.started) {
+      S.progress = { running: true, i: 0, n: 0, current_name: '', done: false };
+      watchScreens(false);
+    }
+    return r;
   }
 
   async function startScreens(textOnly) {
@@ -3885,7 +3924,7 @@
     quickChat.init();
     $('#drawer-backdrop').addEventListener('click', () => drawer.close());
     // the saved theme first, so the page is drawn once in the right colours
-    initTheme().finally(() => go('overview'));
+    initTheme().finally(() => { go('overview'); setTimeout(() => autoScreens(), 2500); });   // new screenshots, read in the background
   }
 
   function boot() {

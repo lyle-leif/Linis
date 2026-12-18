@@ -27,7 +27,7 @@ Download `Linis-Setup-<version>.exe` from the [latest release](https://github.co
 
 The installer isn't code-signed, so Windows SmartScreen may warn: choose **More info → Run anyway**.
 
-The assistant and the Screenshot Analyzer are optional and need [Ollama](https://ollama.com/download). `linis doctor` shows what's missing.
+The assistant and the Screenshot Analyzer are optional and need [Ollama](https://ollama.com/download). `linis doctor` shows what's missing. In the app, new screenshots in Pictures\Screenshots are found and analyzed by themselves, no scan needed (a switch on the Screenshots page turns it off). Linis only suggests; nothing is deleted or ticked.
 
 ## Quick start
 

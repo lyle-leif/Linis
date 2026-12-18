@@ -48,7 +48,7 @@ Sizes are bytes (int). Times are unix seconds (float) or null.
 ### Window look
 - `ui_prefs()` returns the saved settings, or `{}` (also when the file is missing or broken).
 - `ui_prefs_set(prefs)` merges and saves, then returns the saved settings; `{error}` if nothing valid was sent.
-  - Only `{"theme": "green" | "mono"}` and `{"mascot": {"x", "y"}}` are kept: the colour theme, and where Walis sits as fractions 0..1 of the free space in the window. `{"quick_chat_seen": true}` records that the first-run "Click me" hint was shown. Other keys and values are dropped.
+  - Only `{"theme": "green" | "mono"}` and `{"mascot": {"x", "y"}}` are kept: the colour theme, and where Walis sits as fractions 0..1 of the free space in the window. `{"quick_chat_seen": true}` records that the first-run "Click me" hint was shown. `{"screens_auto": true | false}` turns automatic screenshot analysis on or off (default on; the tray icon reads it too). Other keys and values are dropped.
   - Clicking a floating Walis opens a quick-chat bubble in the page. It uses the same `chat_start` / `chat_progress` calls and the same single conversation as the Assistant page, so nothing new is needed here.
   - Saved in `~/.linis/ui.json`, because the window's own storage is wiped when it closes.
 
@@ -118,6 +118,7 @@ own thread with its own SQLite connection. Progress is kept in a lock-protected 
 `screens_progress` reads. Only one run at a time.
 
 - `screens_status()` returns `{"total", "analyzed", "pending", "kept", "by_tag": {tag: count}, "suggested", "suggested_bytes", "ocr", "vision_model", "running", "tags": [...]}`. `vision_model` is null when no vision model is installed (text only). `by_tag` is sorted biggest first.
+- `screens_auto()` looks in the Screenshots folder only (no full scan; it does not change the Overview's "Last scan") and lists new pictures. If automatic analysis is on and some are waiting, it starts the same background run as `screens_start(false)`. Returns `{"found", "pending", "folder", "started", "running", "auto"}`, plus `"skipped"` when the folder is missing or outside the scan folders. The page calls it a moment after opening and each time the Screenshots page opens. It only reads and suggests.
 - `screens_start(text_only=false)` starts a run in the background and returns `{"started": true, "text_only"}` at once. Returns `{"error"}` if a run is already going. `text_only` (only a real `true` counts) skips the vision model. At the end the core refreshes the suggestions.
 - `screens_progress()` returns `{"running", "i", "n", "current_name", "done", "message", "cancelled", "error", "text_only", "started_at", "result"}`.
   `i` of `n` is the picture being read now; `current_name` is its file name (never a path). `done` is true once a run has ended.

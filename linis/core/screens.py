@@ -302,6 +302,35 @@ def candidates(ctx: Context, conn: sqlite3.Connection) -> list[sqlite3.Row]:
     return out
 
 
+def pending_ids(ctx: Context, conn: sqlite3.Connection) -> list[int]:
+    """Screenshots not analyzed yet, or changed since they were (cheap: no file is read)."""
+    have = {r["file_id"]: r["analyzed_at"] or 0 for r in conn.execute("SELECT file_id, analyzed_at FROM screens")}
+    return [r["id"] for r in candidates(ctx, conn)
+            if r["id"] not in have or (r["mtime_ns"] or 0) / 1e9 > have[r["id"]]]
+
+
+def find_new(ctx: Context, conn: sqlite3.Connection) -> dict:
+    """Look in the Screenshots folder only, so new screenshots show up without a full scan.
+
+    The pictures are only listed (never opened or changed); the file index is updated for that
+    folder alone, like the Downloads watcher does. A missing folder, or one outside the scan
+    folders, is skipped quietly."""
+    from . import scanner
+
+    folder = ctx.folders.get("Screenshots")
+    if folder is None or not Path(folder).is_dir():
+        return {"found": 0, "pending": 0, "folder": None, "skipped": "No Screenshots folder found."}
+    try:
+        res = scanner.scan(ctx, conn, roots=[Path(folder)])
+        # a one-folder look is not "the last scan" the Overview and the assistant talk about
+        conn.execute("UPDATE scans SET status = 'folder' WHERE id = ?", (res.scan_id,))
+        conn.commit()
+    except ValueError:
+        return {"found": 0, "pending": 0, "folder": str(folder),
+                "skipped": "The Screenshots folder isn't inside a scan folder."}
+    return {"found": res.files_new, "pending": len(pending_ids(ctx, conn)), "folder": str(folder)}
+
+
 def content_hash(path: str) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:

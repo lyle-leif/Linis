@@ -536,8 +536,10 @@
       const theme = p && (p.theme === 'green' || p.theme === 'mono') ? p.theme : null;
       const spot = m && m.x >= 0 && m.x <= 1 && m.y >= 0 && m.y <= 1;
       const seen = p && p.quick_chat_seen === true;
-      if (!spot && !theme && !seen) return { error: 'Nothing to save.' };
+      const auto = p && typeof p.screens_auto === 'boolean';
+      if (!spot && !theme && !seen && !auto) return { error: 'Nothing to save.' };
       if (seen) uiPrefs.quick_chat_seen = true;
+      if (auto) uiPrefs.screens_auto = p.screens_auto;
       if (spot) uiPrefs.mascot = { x: m.x, y: m.y };
       if (theme) uiPrefs.theme = theme;
       try { sessionStorage.setItem('linis-mock-ui', JSON.stringify(uiPrefs)); } catch (e) { /* preview only */ }
@@ -719,7 +721,7 @@
       };
     },
     // ---- screenshots
-    async screens_status() { await wait(200); shotsTick(); return { ...shotsStatus(), running: !!(shotsRun && !shotsRun.finished), tags: Object.keys(ART) }; },
+    async screens_status() { await wait(200); shotsTick(); return { ...shotsStatus(), running: !!(shotsRun && !shotsRun.finished), tags: Object.keys(ART), auto: uiPrefs.screens_auto !== false }; },
     async screens_start(textOnly) {
       await wait(120);
       shotsTick();
@@ -727,6 +729,16 @@
       shotsRun = { start: Date.now(), n: pendingShots.length, textOnly: textOnly === true, cancelled: false, finished: false };
       shotsLast = { ...shotsBlank, running: true, text_only: textOnly === true, started_at: now() };
       return { started: true, text_only: textOnly === true };
+    },
+    async screens_auto() {   // the folder look takes a moment; the waiting ones are analyzed if the switch is on
+      await wait(500);
+      shotsTick();
+      const running = !!(shotsRun && !shotsRun.finished);
+      const pending = pendingShots.length, auto = uiPrefs.screens_auto !== false;
+      if (running) return { found: 0, pending, started: false, running: true, auto };
+      let started = false;
+      if (pending && auto) { started = !!(await api.screens_start(false)).started; }
+      return { found: pending, pending, folder: H + '\\Pictures\\Screenshots', started, running: started, auto };
     },
     async screens_progress() { await wait(40); shotsTick(); return { ...shotsLast }; },
     async screens_cancel() {

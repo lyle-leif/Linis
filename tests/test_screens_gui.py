@@ -278,3 +278,105 @@ def test_delete_sends_ids_and_returns_no_surprises(api, shots):
     _analyze(api)
     pre = api.screens_delete_preview(_ids(api, "Screenshot meme.png"))
     assert set(pre) == {"items", "total", "big_batch"}
+
+
+# ---------------------------------------------------------------- automatic: no scan, no button
+def test_find_new_reads_only_the_screenshots_folder(ctx, shots):
+    from linis.core import db, screens
+
+    assert str(ctx.home).lower() in str(shots).lower()         # sandbox only
+    other = Path(ctx.folders["Downloads"]) / "Screenshot elsewhere.png"
+    _picture(other, 99)
+    conn = db.open_db(ctx)
+    try:
+        r = screens.find_new(ctx, conn)                        # no full scan before it
+        assert r["found"] == len(SHOTS) and r["pending"] == len(SHOTS) and r["folder"]
+        paths = {c["path"] for c in screens.candidates(ctx, conn)}
+        assert str(other) not in paths and len(paths) == len(SHOTS)
+        # a one-folder look is not "the last scan" of the Overview or the assistant
+        assert conn.execute("SELECT 1 FROM scans WHERE status = 'done'").fetchone() is None
+        assert screens.find_new(ctx, conn)["found"] == 0       # nothing new the second time
+    finally:
+        conn.close()
+
+
+def test_find_new_skips_a_missing_folder(ctx, shots):
+    import shutil
+
+    from linis.core import db, screens
+
+    assert str(ctx.home).lower() in str(shots).lower()
+    shutil.rmtree(shots)
+    conn = db.open_db(ctx)
+    try:
+        r = screens.find_new(ctx, conn)
+        assert r["found"] == 0 and r["pending"] == 0 and r["skipped"]
+    finally:
+        conn.close()
+
+
+def test_screens_auto_finds_and_analyzes_without_a_scan(api):
+    r = api.screens_auto()
+    assert r["found"] == len(SHOTS) and r["started"] and r["auto"] is True
+    p = _wait(api)
+    assert p["done"] and not p["error"]
+    st = api.screens_status()
+    assert st["analyzed"] == len(SHOTS) and st["pending"] == 0 and st["auto"] is True
+    again = api.screens_auto()
+    assert again["pending"] == 0 and not again["started"]
+    assert api._run(lambda: api.conn.execute("SELECT COUNT(*) FROM marks").fetchone()[0])["result"] == 0
+
+
+def test_screens_auto_respects_the_switch(api):
+    assert api.ui_prefs_set({"screens_auto": False})["screens_auto"] is False
+    r = api.screens_auto()
+    assert r["found"] == len(SHOTS) and r["pending"] == len(SHOTS) and not r["started"] and r["auto"] is False
+    st = api.screens_status()
+    assert st["analyzed"] == 0 and st["pending"] == len(SHOTS) and st["auto"] is False
+
+
+def test_screens_auto_does_not_start_twice(ctx, shots):
+    gate = threading.Event()
+
+    def slow(path, text, model):
+        gate.wait(10)
+        return fake_describe(path, text, model)
+
+    a = _make(ctx, describe_fn=slow)
+    try:
+        assert a.screens_auto()["started"]
+        second = a.screens_auto()
+        assert second["running"] and not second["started"]
+        gate.set()
+        assert _wait(a)["done"]
+    finally:
+        gate.set()
+        _teardown(a, ctx)
+
+
+def test_tray_analyzes_new_screenshots_only_when_the_folder_changes(ctx, shots):
+    from linis.core import db
+    from linis.gui import tray
+
+    assert str(ctx.home).lower() in str(shots).lower()
+    calls = []
+    kw = {"ocr_fn": lambda p: calls.append(p) or fake_ocr(p), "describe_fn": fake_describe, "model": "fake-vl"}
+    t = tray.Tray(ctx, interval=0, screens_every=0, launcher=lambda argv: None, screens_kwargs=kw)
+    notes = []
+    t._notify = lambda title, text: notes.append(text)
+    conn = db.open_db(ctx)
+    try:
+        new = t.screens_poll(conn)
+        assert len(calls) == len(SHOTS) and new >= 1
+        assert len(notes) == 1 and "Nothing was deleted" in notes[0]
+        assert t.screens_poll(conn) == 0 and len(calls) == len(SHOTS)   # unchanged folder: nothing read
+        _picture(shots / "Screenshot new.png", 42)
+        t.screens_poll(conn)
+        assert len(calls) == len(SHOTS) + 1                              # only the new one
+        assert conn.execute("SELECT COUNT(*) FROM screens").fetchone()[0] == len(SHOTS) + 1
+        assert conn.execute("SELECT COUNT(*) FROM marks").fetchone()[0] == 0   # the tray never ticks
+        (ctx.data_dir / "ui.json").write_text(json.dumps({"screens_auto": False}), encoding="utf-8")
+        _picture(shots / "Screenshot newer.png", 43)
+        assert t.screens_poll(conn) == 0 and len(calls) == len(SHOTS) + 1   # the switch is off
+    finally:
+        conn.close()

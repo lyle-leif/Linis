@@ -814,12 +814,14 @@ class Api:
     # ------------------------------------------------------------------ window look (theme, mascot place)
     @staticmethod
     def _clean_prefs(prefs: Any) -> dict:
-        """Keep only what the page may store: ``theme`` (green or mono) and ``mascot`` = ``{x, y}``, fractions 0..1, and ``quick_chat_seen`` (the first-run hint was shown)."""
+        """Keep only what the page may store: ``theme`` (green or mono) and ``mascot`` = ``{x, y}``, fractions 0..1, ``quick_chat_seen`` (the first-run hint was shown) and ``screens_auto`` (analyze new screenshots by themselves)."""
         out: dict = {}
         if isinstance(prefs, dict) and prefs.get("theme") in ("green", "mono"):
             out["theme"] = prefs["theme"]
         if isinstance(prefs, dict) and prefs.get("quick_chat_seen") is True:
             out["quick_chat_seen"] = True
+        if isinstance(prefs, dict) and isinstance(prefs.get("screens_auto"), bool):
+            out["screens_auto"] = prefs["screens_auto"]
         m = prefs.get("mascot") if isinstance(prefs, dict) else None
         if isinstance(m, dict):
             try:
@@ -892,6 +894,7 @@ class Api:
                 st["vision_model"] = self._screens_kwargs["model"]
             st["running"] = self._sc_running()
             st["tags"] = list(screens.TAGS)
+            st["auto"] = self.ui_prefs().get("screens_auto", True)
             return st
         return self._read(go)
 
@@ -931,6 +934,26 @@ class Api:
         finally:
             if conn is not None:
                 conn.close()
+
+    def screens_auto(self) -> dict:
+        """Find new screenshots in the Screenshots folder (no full scan) and, unless the user turned
+        automatic analysis off, analyze them in the background. Reading only: nothing is ticked or moved."""
+        if self._sc_running():
+            return {"found": 0, "pending": 0, "started": False, "running": True}
+
+        def go():
+            from linis.core import screens
+
+            return screens.find_new(self._ctx, self.conn)
+        r = self._run(go)
+        if "error" in r:
+            return r
+        r = {**r, "started": False, "running": False, "auto": self.ui_prefs().get("screens_auto", True)}
+        if r["pending"] and r["auto"]:
+            s = self.screens_start(False)
+            r["started"] = bool(s.get("started"))
+            r["running"] = r["started"] or "already" in str(s.get("error", ""))
+        return r
 
     def screens_progress(self) -> dict:
         with self._sc_lock:
