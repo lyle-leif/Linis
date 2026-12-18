@@ -48,7 +48,8 @@ Sizes are bytes (int). Times are unix seconds (float) or null.
 ### Window look
 - `ui_prefs()` returns the saved settings, or `{}` (also when the file is missing or broken).
 - `ui_prefs_set(prefs)` merges and saves, then returns the saved settings; `{error}` if nothing valid was sent.
-  - Only `{"theme": "green" | "mono"}` and `{"mascot": {"x", "y"}}` are kept: the colour theme, and where Walis sits as fractions 0..1 of the free space in the window. Other keys and values are dropped.
+  - Only `{"theme": "green" | "mono"}` and `{"mascot": {"x", "y"}}` are kept: the colour theme, and where Walis sits as fractions 0..1 of the free space in the window. `{"quick_chat_seen": true}` records that the first-run "Click me" hint was shown. Other keys and values are dropped.
+  - Clicking a floating Walis opens a quick-chat bubble in the page. It uses the same `chat_start` / `chat_progress` calls and the same single conversation as the Assistant page, so nothing new is needed here.
   - Saved in `~/.linis/ui.json`, because the window's own storage is wiped when it closes.
 
 ### Icons

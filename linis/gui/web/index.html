@@ -4,14 +4,20 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Linis</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%2322c55e'/%3E%3Cpath d='M8 25 19 13' stroke='%23051' stroke-width='3' stroke-linecap='round'/%3E%3Ccircle cx='23' cy='8' r='2.4' fill='%23051'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="app.css">
 </head>
 <body>
 <div class="app">
   <header class="topbar">
     <div class="brand" title="Everything stays on this laptop.">
-      <span class="brand-dot" aria-hidden="true"></span>
-      <span class="brand-name">Linis</span>
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20 15 9"/><path d="M13.5 6.5 17.5 10.5"/><path class="spark s1" d="M19 3v4M17 5h4"/><path class="spark s2" d="M6 5v2.4M4.8 6.2h2.4"/><path class="spark s3" d="M20 15v2.4M18.8 16.2h2.4"/></svg>
+      </span>
+      <span class="brand-text">
+        <span class="brand-name">Linis</span>
+        <span class="brand-tag">Safe laptop cleaner</span>
+      </span>
     </div>
 
     <nav class="nav" aria-label="Pages">
@@ -61,7 +67,7 @@
   </main>
 </div>
 
-<div class="mascot" id="mascot" role="img" aria-label="Walis, the Linis mascot. Drag to move." tabindex="0" data-pose="sit">
+<div class="mascot" id="mascot" role="button" aria-label="Walis, your assistant. Press Enter to ask a question, or drag to move." aria-haspopup="dialog" aria-controls="quick-chat" aria-expanded="false" tabindex="0" data-pose="sit">
   <img class="mascot-art" id="mascot-art" alt="" draggable="false" hidden>
   <svg class="mascot-placeholder" viewBox="0 0 72 72" aria-hidden="true">
     <ellipse cx="36" cy="64" rx="16" ry="3" fill="#000" opacity=".5"/>

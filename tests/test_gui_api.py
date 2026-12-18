@@ -170,3 +170,10 @@ def test_disk_breakdown_groups_the_saved_report():
     assert sum(got.values()) == 100
     assert disk_breakdown(None, 100) == []
     assert "hidden" not in {g["key"] for g in disk_breakdown(rep, 50)}   # never negative
+
+
+def test_quick_chat_hint_flag_is_saved_and_nothing_else_leaks(api):
+    assert api.ui_prefs_set({"quick_chat_seen": True})["quick_chat_seen"] is True
+    assert api.ui_prefs()["quick_chat_seen"] is True
+    assert "error" in api.ui_prefs_set({"quick_chat_seen": "yes", "evil": 1})      # only a real true is kept
+    assert set(api.ui_prefs()) == {"quick_chat_seen"}

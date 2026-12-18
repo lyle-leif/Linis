@@ -448,7 +448,7 @@
     if (!PAGES[page]) return;
     if (page !== 'apps') drawer.close();
     if (page !== 'screens') state.screens.sel = null;     // leaving the page ends select mode
-    if (page !== 'overview') mascot.dock(null);           // back to floating where the user left him
+    if (page !== 'overview') { mascot.dock(null); mascot.hint(); }   // back to floating where the user left him
     state.page = page;
     $$('.nav button').forEach(b => {
       if (b.dataset.page === page) b.setAttribute('aria-current', 'page');
@@ -3239,10 +3239,18 @@
 
   // ================================================================== ASSISTANT
   let chatBuilt = false;
+  let chatLogEl = null;
+  /** One conversation log shared by the Assistant page and the quick-chat bubble (it moves between them). */
+  const getChatLog = () => chatLogEl || (chatLogEl = h('div', { class: 'chat-log', id: 'chat-log', role: 'log', 'aria-live': 'polite', 'aria-label': 'Conversation' }));
+  const chatFocus = () => { const t = quickChat.isOpen() ? $('#qc-input') : $('#chat-input'); if (t) t.focus(); };
+  const setChatBusy = b => { state.chatBusy = b; $$('.chat-send-btn').forEach(x => { x.disabled = b; }); };
   const CHAT_CHIPS = ['What takes space?', 'Which apps take the most space?', 'What can I clean?', 'Clear temp files'];
 
   function loadChat() {
+    quickChat.close();
     if (!chatBuilt) buildChat();
+    const col = $('#page-chat .chat-col'), shared = getChatLog();
+    if (col && shared.parentElement !== col) col.insertBefore(shared, col.querySelector('.chat-input'));   // the log may be in the quick-chat bubble
     if (!$('#page-chat').classList.contains('started')) mascot.dock($('#chat-dock'));   // Walis greets in the middle until the chat starts
     callRaw('chat_warm');   // load the model while the question is being typed
     setTimeout(() => $('#chat-input').focus(), 30);
@@ -3251,9 +3259,9 @@
   function buildChat() {
     chatBuilt = true;
     const root = $('#page-chat');
-    const log = h('div', { class: 'chat-log', id: 'chat-log', role: 'log', 'aria-live': 'polite', 'aria-label': 'Conversation' });
+    const log = getChatLog();
     const ta = h('textarea', { id: 'chat-input', rows: '1', placeholder: 'Ask Walis about your storage…', 'aria-label': 'Message to Linis' });
-    const sendBtn = h('button', { class: 'send-btn', type: 'button', 'aria-label': 'Send', id: 'chat-send' }, h('span', { html: ICON.send, style: { display: 'inline-flex' } }));
+    const sendBtn = h('button', { class: 'send-btn chat-send-btn', type: 'button', 'aria-label': 'Send', id: 'chat-send' }, h('span', { html: ICON.send, style: { display: 'inline-flex' } }));
     const grow = () => { ta.style.height = 'auto'; ta.style.height = Math.min(180, ta.scrollHeight) + 'px'; };
     ta.addEventListener('input', grow);
     ta.addEventListener('keydown', e => {
@@ -3281,7 +3289,7 @@
   }
 
   function scrollChat() {
-    const log = $('#chat-log');
+    const log = getChatLog();
     log.scrollTop = log.scrollHeight;
   }
 
@@ -3304,18 +3312,17 @@
   }
 
   async function ask(text) {
-    const log = $('#chat-log');
+    const log = getChatLog();
     if (!$('#page-chat').classList.contains('started')) { $('#page-chat').classList.add('started'); mascot.dock(null); }
     log.appendChild(h('div', { class: 'msg user', text }));
     const thinking = h('div', { class: 'thinking', role: 'status' }, h('span', { class: 'dots', 'aria-hidden': 'true' }, h('span'), h('span'), h('span')), h('span', { text: 'thinking…' }));
     log.appendChild(thinking);
     scrollChat();
-    state.chatBusy = true;
-    $('#chat-send').disabled = true;
+    setChatBusy(true);
     const r = await streamChat(text, thinking);
-    state.chatBusy = false;
-    $('#chat-send').disabled = false;
+    setChatBusy(false);
     thinking.remove();
+    if (!quickChat.isOpen() && state.page !== 'chat') mascot.unread(true);   // the answer waits for you
     if (!r || r.error) {
       log.appendChild(h('div', { class: 'msg bot' }, h('span', { class: 'bad', text: String(r && r.error || 'No answer.') })));
       scrollChat();
@@ -3333,7 +3340,7 @@
     if (r.model) msg.appendChild(h('div', { class: 'meta', text: r.model }));
     log.appendChild(msg);
     scrollChat();
-    $('#chat-input').focus();
+    chatFocus();
     if ((r.overrides || []).length) await handleOverrides(r.overrides);
     if (pa) mascot.flash('point', 6000);   // the card asks; nothing runs until Yes
     else refreshBadges();
@@ -3348,12 +3355,12 @@
 
   /** Walis says something in the chat (after an answered question). */
   function chatSay(md) {
-    const log = $('#chat-log');
-    if (!log) { toast(md.replace(/\*\*/g, ''), 'info', 7000); return; }
+    const log = getChatLog();
     const msg = h('div', { class: 'msg bot' });
     msg.innerHTML = renderMarkdown(md);
     log.appendChild(msg);
     scrollChat();
+    if (!quickChat.isOpen() && state.page !== 'chat') { toast(md.replace(/\*\*/g, ''), 'info', 7000); mascot.unread(true); }
   }
 
   function removalLine(name, o) {
@@ -3571,6 +3578,7 @@
       const b = el.getBoundingClientRect();
       if (!b.width) return;
       el.classList.toggle('face-left', b.left + b.width / 2 > innerWidth / 2);
+      document.dispatchEvent(new Event('mascot-moved'));   // the quick-chat bubble follows
     }
 
     function place() {
@@ -3616,12 +3624,12 @@
       caches_progress: 'vacuum', hidden_progress: 'vacuum', chat_progress: 'think',
     };
     const busy = new Map();          // method -> pose
-    let caution = false, reaction = null, reactionTimer = null, sleepTimer = null, asleep = false;
+    let caution = false, reaction = null, reactionTimer = null, sleepTimer = null, asleep = false, listening = false;
 
     function update() {
       const work = [...busy.values()];
       const next = caution ? 'caution'
-        : reaction || ['vacuum', 'search', 'think'].find(p => work.includes(p)) || (asleep ? 'sleep' : 'sit');
+        : reaction || ['vacuum', 'search', 'think'].find(p => work.includes(p)) || (listening ? 'listen' : asleep ? 'sleep' : 'sit');
       if (el && el.dataset.pose !== next) pose(next);
     }
 
@@ -3651,7 +3659,27 @@
       update();
     }
 
-    function onClick() { flash('wave', 2500); }
+    function onClick() {
+      if (!el.classList.contains('docked') && state.page !== 'chat') { quickChat.toggle(); return; }   // floating: open the quick chat
+      flash('wave', 2500);
+    }
+
+    /* "Click me to ask anything": shown once, the first time he floats; the click that opens the chat saves that it was seen. */
+    let hintEl = null, hintSeen = true, hintShown = false;
+    function hint() {
+      if (!el || !hintEl || hintSeen || hintShown || el.classList.contains('docked')) return;
+      hintShown = true; hintEl.hidden = false;
+      setTimeout(() => { hintEl.hidden = true; }, 6000);
+    }
+    function hintDone() {
+      if (hintSeen) return;
+      hintSeen = true;
+      if (hintEl) hintEl.hidden = true;
+      callRaw('ui_prefs_set', { quick_chat_seen: true });
+    }
+    const unread = b => { if (el) el.classList.toggle('has-unread', !!b); };
+    const setListening = b => { listening = !!b; update(); };
+    const focusMe = () => { if (el) el.focus(); };
 
     function init() {
       el = $('#mascot');
@@ -3659,6 +3687,9 @@
       if (!el) return;
       POSES.forEach(p => { new Image().src = `mascot/${p}.png`; });   // no flicker on a pose change
       flash('wave', 3000);
+      hintEl = h('span', { class: 'mascot-hint', 'aria-hidden': 'true', text: 'Click me to ask anything' });
+      hintEl.hidden = true;
+      el.appendChild(hintEl);
 
       new MutationObserver(() => { caution = !!$('#modals .modal-foot .btn.danger'); update(); })
         .observe($('#modals'), { childList: true, subtree: true });
@@ -3692,6 +3723,7 @@
       el.addEventListener('pointercancel', end);
 
       el.addEventListener('keydown', e => {
+        if ((e.key === 'Enter' || e.key === ' ') && e.target === el) { e.preventDefault(); onClick(); return; }
         const d = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
         if (!d || el.classList.contains('docked')) return;
         e.preventDefault();
@@ -3704,10 +3736,121 @@
       callRaw('ui_prefs').then(p => {
         const m = p && !p.error && p.mascot;
         if (m && Number.isFinite(m.x) && Number.isFinite(m.y)) { pos = { x: clamp01(m.x), y: clamp01(m.y) }; place(); }
+        hintSeen = !(p && !p.error && !p.quick_chat_seen);   // an unreadable answer means no hint
       });
     }
 
-    return { init, dock, pose, flash, before, after };
+    return { init, dock, pose, flash, before, after, hint, hintDone, unread, setListening, focusMe };
+  })();
+
+  // ================================================================== quick chat (click Walis anywhere but the Overview)
+  const quickChat = (() => {
+    const PAGE_CHIPS = {
+      storage: ['What takes space?', 'Which folders are biggest?'],
+      apps: ['Which apps take the most space?', 'What can I uninstall?'],
+      clean: ['What can I clean?', 'Clear temp files'],
+      screens: ['Which screenshots can I delete?', 'Analyze my screenshots'],
+      bin: ['What is in the Recycle Bin?', 'Undo the last clean'],
+    };
+    const W = 340, H = 430, GAP = 12, PAD = 8;
+    let box = null, input = null, chips = null, isOpen = false;
+
+    function build() {
+      input = h('textarea', { id: 'qc-input', rows: '1', placeholder: 'Ask Walis…', 'aria-label': 'Message to Walis' });
+      const grow = () => { input.style.height = 'auto'; input.style.height = Math.min(110, input.scrollHeight) + 'px'; };
+      const send = text => {
+        const t = (text ?? input.value).trim();
+        if (!t || state.chatBusy) return;
+        input.value = ''; grow();
+        ask(t);
+        refreshChips();
+      };
+      input.addEventListener('input', grow);
+      input.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } });
+      const sendBtn = h('button', { class: 'send-btn chat-send-btn', type: 'button', 'aria-label': 'Send', onclick: () => send() }, h('span', { html: ICON.send, style: { display: 'inline-flex' } }));
+      sendBtn.disabled = state.chatBusy;
+      chips = h('div', { class: 'chips qc-chips', role: 'group', 'aria-label': 'Suggestions' });
+      chips.send = send;
+      box = h('div', { class: 'quick-chat', id: 'quick-chat', role: 'dialog', 'aria-label': 'Ask Walis' },
+        h('div', { class: 'qc-head' },
+          h('b', { text: 'Ask Walis' }),
+          h('button', { class: 'btn ghost small', type: 'button', onclick: () => { close(); go('chat'); } }, 'Open full assistant'),
+          h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close', html: ICON.close, onclick: () => close(true) })),
+        h('div', { class: 'qc-body' }),
+        chips,
+        h('div', { class: 'chat-input' }, input, sendBtn));
+      box.hidden = true;
+      document.body.appendChild(box);
+    }
+
+    function refreshChips() {
+      const empty = getChatLog().childElementCount === 0;
+      chips.hidden = !empty;
+      if (!empty) return;
+      chips.replaceChildren(...(PAGE_CHIPS[state.page] || CHAT_CHIPS).map(c => h('button', { class: 'chip', type: 'button', onclick: () => chips.send(c) }, c)));
+    }
+
+    function reposition() {
+      if (!isOpen) return;
+      const m = $('#mascot').getBoundingClientRect();
+      box.classList.toggle('narrow', innerWidth < 520);
+      if (innerWidth < 520) { box.style.left = box.style.top = ''; box.dataset.side = 'sheet'; return; }
+      const w = Math.min(W, innerWidth - 2 * PAD), hh = Math.min(H, innerHeight - 2 * PAD);
+      let left = Math.min(Math.max(PAD, m.left + m.width / 2 - w / 2), innerWidth - w - PAD), top, side;
+      if (m.top - GAP - hh >= PAD) { top = m.top - GAP - hh; side = 'above'; }
+      else if (m.bottom + GAP + hh <= innerHeight - PAD) { top = m.bottom + GAP; side = 'below'; }
+      else {
+        side = 'side';
+        left = m.right + GAP + w <= innerWidth - PAD ? m.right + GAP : Math.max(PAD, m.left - GAP - w);
+        top = Math.min(Math.max(PAD, m.top + m.height / 2 - hh / 2), innerHeight - hh - PAD);
+      }
+      Object.assign(box.style, { left: `${left}px`, top: `${top}px`, width: `${w}px`, height: `${hh}px` });
+      box.dataset.side = side;
+      box.style.setProperty('--tx', `${Math.min(w - 24, Math.max(24, m.left + m.width / 2 - left))}px`);
+    }
+
+    function open() {
+      if (isOpen || $('#page-chat') && state.page === 'chat') return;
+      if (!box) build();
+      box.querySelector('.qc-body').appendChild(getChatLog());
+      box.hidden = false; isOpen = true;
+      $('#mascot').setAttribute('aria-expanded', 'true');
+      refreshChips(); reposition(); scrollChat();
+      mascot.setListening(true); mascot.unread(false); mascot.hintDone();
+      callRaw('chat_warm');
+      input.focus();
+    }
+
+    function close(refocus) {
+      if (!isOpen) return;
+      box.hidden = true; isOpen = false;
+      $('#mascot').setAttribute('aria-expanded', 'false');
+      mascot.setListening(false);
+      if (refocus) mascot.focusMe();
+    }
+
+    const toggle = () => (isOpen ? close(true) : open());
+
+    function init() {
+      document.addEventListener('mascot-moved', () => {
+        if (!isOpen) return;
+        if ($('#mascot').classList.contains('docked')) close(); else reposition();    // on the Overview he sits in the card
+      });
+      addEventListener('resize', reposition);
+      document.addEventListener('keydown', e => {
+        if (e.key === 'Escape' && isOpen && !$('#modals').firstElementChild) { e.preventDefault(); close(true); }
+        if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
+          e.preventDefault();
+          if (state.page === 'overview' || state.page === 'chat') go('chat'); else toggle();
+        }
+      });
+      document.addEventListener('pointerdown', e => {
+        if (!isOpen || e.target.closest('#quick-chat, #mascot, #modals')) return;
+        close();
+      });
+    }
+
+    return { open, close, toggle, init, reposition, isOpen: () => isOpen };
   })();
 
   // ================================================================== theme (green, or black and white)
@@ -3739,6 +3882,7 @@
     }
     addEventListener('resize', moveGlider);
     mascot.init();
+    quickChat.init();
     $('#drawer-backdrop').addEventListener('click', () => drawer.close());
     // the saved theme first, so the page is drawn once in the right colours
     initTheme().finally(() => go('overview'));

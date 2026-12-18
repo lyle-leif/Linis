@@ -535,7 +535,9 @@
       const m = p && p.mascot;
       const theme = p && (p.theme === 'green' || p.theme === 'mono') ? p.theme : null;
       const spot = m && m.x >= 0 && m.x <= 1 && m.y >= 0 && m.y <= 1;
-      if (!spot && !theme) return { error: 'Nothing to save.' };
+      const seen = p && p.quick_chat_seen === true;
+      if (!spot && !theme && !seen) return { error: 'Nothing to save.' };
+      if (seen) uiPrefs.quick_chat_seen = true;
       if (spot) uiPrefs.mascot = { x: m.x, y: m.y };
       if (theme) uiPrefs.theme = theme;
       try { sessionStorage.setItem('linis-mock-ui', JSON.stringify(uiPrefs)); } catch (e) { /* preview only */ }

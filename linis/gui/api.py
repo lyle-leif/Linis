@@ -814,10 +814,12 @@ class Api:
     # ------------------------------------------------------------------ window look (theme, mascot place)
     @staticmethod
     def _clean_prefs(prefs: Any) -> dict:
-        """Keep only what the page may store: ``theme`` (green or mono) and ``mascot`` = ``{x, y}``, fractions 0..1."""
+        """Keep only what the page may store: ``theme`` (green or mono) and ``mascot`` = ``{x, y}``, fractions 0..1, and ``quick_chat_seen`` (the first-run hint was shown)."""
         out: dict = {}
         if isinstance(prefs, dict) and prefs.get("theme") in ("green", "mono"):
             out["theme"] = prefs["theme"]
+        if isinstance(prefs, dict) and prefs.get("quick_chat_seen") is True:
+            out["quick_chat_seen"] = True
         m = prefs.get("mascot") if isinstance(prefs, dict) else None
         if isinstance(m, dict):
             try:
